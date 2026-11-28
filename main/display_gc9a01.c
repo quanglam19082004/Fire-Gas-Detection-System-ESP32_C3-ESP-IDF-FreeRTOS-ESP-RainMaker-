@@ -11,6 +11,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_gc9a01.h"
+#include "qrcode.h"
 #include "app_config.h"
 
 static const char *TAG = "DISPLAY_GC9A01";
@@ -48,8 +49,18 @@ static uint16_t *s_draw_buf = NULL;
 static SemaphoreHandle_t s_dma_done_sem = NULL;
 static bool s_dma_pending = false;
 
+typedef enum {
+    LCD_MODE_BOOT = 0,
+    LCD_MODE_MONITOR,
+    LCD_MODE_QR,
+    LCD_MODE_WIFI_RESET
+} lcd_screen_mode_t;
+
 static bool s_has_rendered_monitor = false;
+static lcd_screen_mode_t s_screen_mode = LCD_MODE_BOOT;
 static TrangThaiHeThong_t s_last_state;
+static char s_last_qr_name[20] = {0};
+static char s_last_qr_pop[16] = {0};
 
 /* ========================================================================= *
  * FONT BITMAP 5x7 TU CHUA (ASCII 0x20..0x7F, byte 0x7F = ky tu do 'o')
@@ -334,14 +345,14 @@ static void lcd_draw_text_box(int x, int y, int box_w, int box_h,
 
 static void lcd_draw_static_labels(void)
 {
-    /* Duong phan cach trong vung an toan hinh tron (bo cuc 4 hang thoang, can doi) */
+    /* Duong phan cach trong vung an toan hinh tron (x: 35..205, y: 35..205) */
     lcd_fill_rect(40, 76, 160, 2, COLOR_DIVIDER);
     lcd_fill_rect(46, 146, 148, 2, COLOR_DIVIDER);
 
     /* Nhan tinh (scale 2 -> 10x14 px/ky tu) */
-    lcd_draw_text_box(38, 86,  50, 22, "LUA:",   2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
-    lcd_draw_text_box(38, 116, 50, 22, "KHI:",   2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
-    lcd_draw_text_box(46, 155, 72, 20, "SU CO:", 2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
+    lcd_draw_text_box(36, 86,  74, 22, "FLAME:",  2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
+    lcd_draw_text_box(36, 116, 50, 22, "GAS:",    2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
+    lcd_draw_text_box(42, 155, 86, 20, "EVENTS:", 2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
 }
 
 esp_err_t display_gc9a01_init(void)
@@ -410,12 +421,15 @@ void display_gc9a01_show_boot(uint32_t preheat_ms)
     unsigned int sec = (unsigned int)((preheat_ms + 999U) / 1000U);
     snprintf(sub, sizeof(sub), "PRE-HEAT %us...", sec);
 
+    s_screen_mode = LCD_MODE_BOOT;
+    s_has_rendered_monitor = false;
+
     lcd_draw_ring_background(COLOR_BLUE_RING, COLOR_BG_DARK);
-    lcd_draw_text_box(48, 52, 144, 24, "BAO CHAY",     2, COLOR_CYAN,       COLOR_BG_DARK, true);
+    lcd_draw_text_box(48, 52, 144, 24, "FIRE ALARM", 2, COLOR_CYAN,       COLOR_BG_DARK, true);
     lcd_fill_rect(50, 82, 140, 2, COLOR_DIVIDER);
-    lcd_draw_text_box(48, 96, 144, 22, "KHOI DONG",    2, COLOR_WHITE,      COLOR_BG_DARK, true);
-    lcd_draw_text_box(40, 128, 160, 22, sub,           2, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
-    lcd_draw_text_box(48, 162, 144, 20, "DONG BO RTOS", 2, COLOR_MUTED_TEXT, COLOR_BG_DARK, true);
+    lcd_draw_text_box(48, 96, 144, 22, "BOOTING...", 2, COLOR_WHITE,      COLOR_BG_DARK, true);
+    lcd_draw_text_box(35, 128, 170, 22, sub,         2, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
+    lcd_draw_text_box(48, 162, 144, 20, "RTOS SYNC", 2, COLOR_MUTED_TEXT, COLOR_BG_DARK, true);
 }
 
 void display_gc9a01_render_monitor_frame(void)
@@ -424,31 +438,153 @@ void display_gc9a01_render_monitor_frame(void)
     memset(&s_last_state, 0, sizeof(s_last_state));
 }
 
+static void lcd_qr_render_cb(esp_qrcode_handle_t qrcode)
+{
+    if (s_draw_buf == NULL || qrcode == NULL) {
+        return;
+    }
+
+    const int box_x = 54;
+    const int box_y = 32;
+    const int box_sz = 132;
+    const int qr_size = esp_qrcode_get_size(qrcode);
+    if (qr_size <= 0) {
+        lcd_fill_rect(box_x, box_y, box_sz, box_sz, COLOR_WHITE);
+        return;
+    }
+
+    int scale = (qr_size <= 37) ? 3 : 2;
+    while (scale > 1 && (qr_size * scale > (box_sz - 12))) {
+        scale--;
+    }
+
+    const int qr_px = qr_size * scale;
+    const int pad_x = (box_sz - qr_px) / 2;
+    const int pad_y = (box_sz - qr_px) / 2;
+
+    const uint16_t be_white = RGB565_BE(COLOR_WHITE);
+    const uint16_t be_black = RGB565_BE(COLOR_BLACK);
+    const int max_rows = (int)(LCD_DRAW_BUF_PIXELS / box_sz);
+
+    int cur_y = 0;
+    while (cur_y < box_sz) {
+        int chunk_h = box_sz - cur_y;
+        if (chunk_h > max_rows) {
+            chunk_h = max_rows;
+        }
+
+        lcd_wait_dma();
+        for (int r = 0; r < chunk_h; r++) {
+            int ly = cur_y + r;
+            uint16_t *dst = &s_draw_buf[r * box_sz];
+
+            if (ly < pad_y || ly >= (pad_y + qr_px)) {
+                for (int lx = 0; lx < box_sz; lx++) {
+                    dst[lx] = be_white;
+                }
+            } else {
+                int qy = (ly - pad_y) / scale;
+                for (int lx = 0; lx < box_sz; lx++) {
+                    if (lx >= pad_x && lx < (pad_x + qr_px)) {
+                        int qx = (lx - pad_x) / scale;
+                        dst[lx] = esp_qrcode_get_module(qrcode, qx, qy) ? be_black : be_white;
+                    } else {
+                        dst[lx] = be_white;
+                    }
+                }
+            }
+        }
+        lcd_flush_rect(box_x, box_y + cur_y, box_x + box_sz, box_y + cur_y + chunk_h);
+        cur_y += chunk_h;
+    }
+}
+
+void display_gc9a01_show_qr(const char *service_name, const char *pop)
+{
+    if (s_panel_handle == NULL || service_name == NULL || pop == NULL) {
+        return;
+    }
+
+    if ((s_screen_mode == LCD_MODE_QR) &&
+        (strncmp(s_last_qr_name, service_name, sizeof(s_last_qr_name)) == 0) &&
+        (strncmp(s_last_qr_pop, pop, sizeof(s_last_qr_pop)) == 0)) {
+        return;
+    }
+
+    s_screen_mode = LCD_MODE_QR;
+    s_has_rendered_monitor = false;
+    snprintf(s_last_qr_name, sizeof(s_last_qr_name), "%s", service_name);
+    snprintf(s_last_qr_pop, sizeof(s_last_qr_pop), "%s", pop);
+
+    lcd_draw_ring_background(COLOR_BLUE_RING, COLOR_BG_DARK);
+    lcd_draw_text_box(64, 20, 112, 10, "SCAN RAINMAKER QR", 1, COLOR_CYAN, COLOR_BG_DARK, true);
+
+    char payload[128];
+    snprintf(payload, sizeof(payload),
+             "{\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\",\"transport\":\"ble\"}",
+             service_name, pop);
+
+    esp_qrcode_config_t qr_cfg = ESP_QRCODE_CONFIG_DEFAULT();
+    qr_cfg.display_func = lcd_qr_render_cb;
+    qr_cfg.max_qrcode_version = 10;
+    qr_cfg.qrcode_ecc_level = ESP_QRCODE_ECC_LOW;
+
+    if (esp_qrcode_generate(&qr_cfg, payload) != ESP_OK) {
+        lcd_fill_rect(54, 32, 132, 132, COLOR_WHITE);
+        lcd_draw_text_box(64, 86, 112, 22, "QR ERROR", 2, COLOR_DANGER_RED, COLOR_WHITE, true);
+    }
+
+    char ble_line[32];
+    char pop_line[28];
+    snprintf(ble_line, sizeof(ble_line), "BLE: %s", service_name);
+    snprintf(pop_line, sizeof(pop_line), "PoP: %s", pop);
+
+    lcd_draw_text_box(48, 170, 144, 14, ble_line,        1, COLOR_CYAN,       COLOR_BG_DARK, true);
+    lcd_draw_text_box(48, 185, 144, 14, pop_line,        1, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
+    lcd_draw_text_box(64, 200, 112, 11, "ESP RAINMAKER", 1, COLOR_MUTED_TEXT, COLOR_BG_DARK, true);
+}
+
+void display_gc9a01_show_wifi_reset(void)
+{
+    if (s_panel_handle == NULL || s_screen_mode == LCD_MODE_WIFI_RESET) {
+        return;
+    }
+
+    s_screen_mode = LCD_MODE_WIFI_RESET;
+    s_has_rendered_monitor = false;
+
+    lcd_draw_ring_background(COLOR_WARN_AMBER, COLOR_BG_DARK);
+    lcd_draw_text_box(40, 76,  160, 26, "WIFI RESET",   2, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
+    lcd_fill_rect(50, 110, 140, 2, COLOR_DIVIDER);
+    lcd_draw_text_box(36, 122, 168, 22, "REBOOTING...", 2, COLOR_WHITE,      COLOR_BG_DARK, true);
+}
+
 void display_gc9a01_update(const TrangThaiHeThong_t *state)
 {
     if (state == NULL || s_panel_handle == NULL) {
         return;
     }
 
-    bool force_all = !s_has_rendered_monitor;
+    bool force_all = (!s_has_rendered_monitor) || (s_screen_mode != LCD_MODE_MONITOR);
+    s_screen_mode = LCD_MODE_MONITOR;
     bool level_changed = force_all || (state->muc_canh_bao != s_last_state.muc_canh_bao);
 
     if (level_changed) {
         uint16_t ring_col = COLOR_SAFE_GREEN;
         uint16_t banner_bg = COLOR_SAFE_GREEN;
         uint16_t banner_fg = COLOR_WHITE;
-        const char *banner_txt = "AN TOAN";
+        const char *banner_txt = "SAFE";
 
         if (state->muc_canh_bao == MUC_CANH_BAO) {
             ring_col = COLOR_WARN_AMBER;
             banner_bg = COLOR_WARN_AMBER;
             banner_fg = COLOR_BLACK;
-            banner_txt = "CANH BAO";
+            banner_txt = "WARNING";
         } else if (state->muc_canh_bao == MUC_NGUY_HIEM) {
             ring_col = COLOR_DANGER_RED;
             banner_bg = COLOR_DANGER_BANNER;
             banner_fg = COLOR_WHITE;
-            banner_txt = "NGUY HIEM!";
+            banner_txt = "DANGER!";
         }
 
         lcd_draw_ring_background(ring_col, COLOR_BG_DARK);
@@ -458,9 +594,9 @@ void display_gc9a01_update(const TrangThaiHeThong_t *state)
     }
 
     if (force_all || (state->co_lua != s_last_state.co_lua)) {
-        const char *flame_txt = state->co_lua ? "CO LUA!" : "An toan";
+        const char *flame_txt = state->co_lua ? "FIRE!" : "SAFE";
         uint16_t flame_col = state->co_lua ? COLOR_DANGER_RED : COLOR_SAFE_TEXT;
-        lcd_draw_text_box(92, 86, 110, 22, flame_txt, 2, flame_col, COLOR_BG_DARK, false);
+        lcd_draw_text_box(114, 86, 90, 22, flame_txt, 2, flame_col, COLOR_BG_DARK, false);
     }
 
     if (force_all || (state->co_khi != s_last_state.co_khi) ||
@@ -472,20 +608,28 @@ void display_gc9a01_update(const TrangThaiHeThong_t *state)
             snprintf(gas_buf, sizeof(gas_buf), "%.1f ppm", state->ppm);
         }
         uint16_t gas_col = state->co_khi ? COLOR_WARN_AMBER : COLOR_WHITE;
-        lcd_draw_text_box(92, 116, 110, 22, gas_buf, 2, gas_col, COLOR_BG_DARK, false);
+        lcd_draw_text_box(90, 116, 114, 22, gas_buf, 2, gas_col, COLOR_BG_DARK, false);
     }
 
     if (force_all || (state->so_lan_su_co != s_last_state.so_lan_su_co)) {
         char cnt_buf[16];
         snprintf(cnt_buf, sizeof(cnt_buf), "%lu", (unsigned long)state->so_lan_su_co);
-        lcd_draw_text_box(122, 155, 72, 20, cnt_buf, 2, COLOR_CYAN, COLOR_BG_DARK, false);
+        lcd_draw_text_box(132, 155, 66, 20, cnt_buf, 2, COLOR_CYAN, COLOR_BG_DARK, false);
     }
 
     if (force_all || (state->is_muted != s_last_state.is_muted)) {
         if (state->is_muted) {
             lcd_draw_text_box(56, 182, 128, 22, "MUTE (15s)", 2, COLOR_BLACK, COLOR_WARN_AMBER, true);
         } else {
-            lcd_draw_text_box(56, 182, 128, 22, "COI: BAT", 2, COLOR_MUTED_TEXT, COLOR_PANEL_DARK, true);
+            lcd_draw_text_box(56, 182, 128, 22, "BUZZ: ON", 2, COLOR_MUTED_TEXT, COLOR_PANEL_DARK, true);
+        }
+    }
+
+    if (force_all || (state->cloud_online != s_last_state.cloud_online)) {
+        if (state->cloud_online) {
+            lcd_draw_text_box(76, 208, 88, 12, "NET: ON", 1, COLOR_CYAN, COLOR_PANEL_DARK, true);
+        } else {
+            lcd_draw_text_box(76, 208, 88, 12, "NET: OFF", 1, COLOR_MUTED_TEXT, COLOR_PANEL_DARK, true);
         }
     }
 

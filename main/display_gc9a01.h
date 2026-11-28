@@ -25,4 +25,14 @@ void display_gc9a01_render_monitor_frame(void);
  */
 void display_gc9a01_update(const TrangThaiHeThong_t *state);
 
+/**
+ * @brief Hien thi ma QR + PoP BLE Provisioning cho ESP RainMaker tren GC9A01.
+ */
+void display_gc9a01_show_qr(const char *service_name, const char *pop);
+
+/**
+ * @brief Hien thi thong bao dang reset cau hinh Wi-Fi khi giu nut BOOT >= 5s.
+ */
+void display_gc9a01_show_wifi_reset(void);
+
 #endif /* DISPLAY_GC9A01_H */

@@ -74,18 +74,22 @@
 #define EFFECT_PERIOD_DANGER_MS     200         /* Chu ky nhay Do muc DANGER */
 #define MUTE_DEBOUNCE_MS            50          /* Chong doi nut Mute */
 #define MUTE_TIMEOUT_MS             15000       /* Tu dong bat lai coi sau 15 giay */
+#define BOOT_RESET_HOLD_MS          5000        /* Giu nut BOOT >= 5s de reset Wi-Fi */
+#define BOOT_RESET_POLL_MS          50          /* Chu ky kiem tra giu nut BOOT */
+#define QR_DISPLAY_TIMEOUT_MS       90000       /* Tu dong an QR ve giao dien Local sau 90s */
 
 #define SENSOR_QUEUE_LEN            8
 #define LOG_SEM_MAX_COUNT           10
 #define LOG_RING_BUFFER_SIZE        10
 
-/* Stack size (toi thieu 3072 - 4096 bytes/task) */
+/* Stack size (toi thieu 3072 - 6144 bytes/task) */
 #define TASK_STACK_FLAME            3072
 #define TASK_STACK_CENTER           4096
 #define TASK_STACK_MQ9              3072
 #define TASK_STACK_MUTE             3072
-#define TASK_STACK_LCD              4096
+#define TASK_STACK_LCD              6144
 #define TASK_STACK_LOG              3072
+#define TASK_STACK_RMAKER           6144
 
 /* Do uu tien cac Task */
 #define TASK_PRIO_FLAME             5
@@ -94,5 +98,26 @@
 #define TASK_PRIO_MUTE              3
 #define TASK_PRIO_LCD               2
 #define TASK_PRIO_LOG               1
+#define TASK_PRIO_RMAKER            1
+
+/* ========================================================================= *
+ * 4. CAU HINH ESP RAINMAKER & BLE PROVISIONING
+ * ========================================================================= */
+
+#define RMAKER_NODE_NAME            "Fire & Gas Alarm"
+#define RMAKER_NODE_TYPE            "Safety Sensor"
+#define RMAKER_DEVICE_NAME          "Fire & Gas Detector"
+
+#define RMAKER_USE_FIXED_POP        0           /* 1: dung RMAKER_POP_FIXED, 0: sinh tu MAC */
+#define RMAKER_POP_FIXED            "12345678"
+
+#define RMAKER_ALERT_COOLDOWN_MS    20000       /* Chong spam Push Alert cung muc do */
+#define RMAKER_REPORT_PERIOD_MS     5000        /* Chu ky bao cao dinh ky len Cloud */
+#define RMAKER_PPM_REPORT_DELTA     0.5f        /* Gui ngay khi PPM bien thien >= 0.5 */
+
+#define RMAKER_GAS_THRESHOLD_MIN    2.0f
+#define RMAKER_GAS_THRESHOLD_MAX    20.0f
+#define RMAKER_GAS_THRESHOLD_STEP   0.5f
+#define RMAKER_GAS_THRESHOLD_DEF    KHI_NGUONG_BAO
 
 #endif /* APP_CONFIG_H */
