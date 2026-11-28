@@ -1,3 +1,20 @@
+# ESP-IDF build outputs & artifacts
+build/
 **/build/
+*.bin
+*.elf
+*.map
+*.o
+*.d
+
+# ESP-IDF managed components & lockfile
+managed_components/
 **/managed_components/**
-.vscode/settings.json
+dependencies.lock
+
+# Local sdkconfig backup
+sdkconfig.old
+
+# Local IDE / editor settings
+.vscode/
+.vscode/**

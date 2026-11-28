@@ -1,5 +1,13 @@
 idf_component_register(
-    SRCS "main.c"
+    SRCS
+        "main.c"
+        "sensor_adc.c"
+        "display_gc9a01.c"
+        "led_buzzer.c"
     INCLUDE_DIRS "."
-    REQUIRES ssd1306 esp_driver_gpio esp_driver_i2c esp_adc
+    REQUIRES
+        esp_driver_gpio
+        esp_driver_spi
+        esp_adc
+        esp_lcd
 )
