@@ -27,30 +27,19 @@ typedef enum {
 /* Trang thai tong hop cua he thong (duoc bao ve boi xStateMutex) */
 typedef struct {
     float ppm;
-    bool co_lua;            /* Trang thai lua hien thi/log (bao gom giu 3 giay) */
-    bool co_khi;            /* Trang thai khi hien thi/log (bao gom giu 3 giay) */
+    bool co_lua;            /* Trang thai lua hien thi/cloud (bao gom giu 3 giay) */
+    bool co_khi;            /* Trang thai khi hien thi/cloud (bao gom giu 3 giay) */
     MucCanhBao_t muc_canh_bao;
-    bool is_muted;
     uint32_t so_lan_su_co;
     float nguong_khi_bao;   /* Nguong bao dong MQ-9 dong (ppm) */
     float nguong_khi_tat;   /* Nguong tat hysteresis MQ-9 dong (ppm) */
     bool cloud_online;      /* Trang thai ket noi ESP RainMaker MQTT */
     bool prov_active;       /* Dang mo BLE Provisioning */
     bool qr_display_active; /* Cho phep hien man hinh QR (tat sau 90s timeout) */
-    bool wifi_resetting;    /* Dang reset Wi-Fi khi giu nut BOOT / Disconnect app */
+    bool wifi_resetting;    /* Dang reset Wi-Fi khi nhan dup GPIO9 / Disconnect app */
     char prov_name[20];     /* Ten thiet bi BLE PROV_XXXXXX */
     char prov_pop[16];      /* Ma PoP 8 ky tu */
 } TrangThaiHeThong_t;
-
-/* Ban ghi su co luu trong ring-buffer RAM */
-typedef struct {
-    uint32_t incident_id;
-    TickType_t timestamp_ticks;
-    MucCanhBao_t muc_canh_bao;
-    bool co_lua;
-    bool co_khi;
-    float ppm;
-} SuCoLogEntry_t;
 
 /* Event Bits cho xBootSyncGroup (dong bo khoi dong bang xEventGroupSync) */
 #define BOOT_BIT_LCD        (1U << 0)
@@ -63,7 +52,6 @@ typedef struct {
 #define BIT_KHI             (1U << 1)   /* Trang thai khi tuc thoi (hysteresis) */
 #define BIT_GIU_LUA         (1U << 2)   /* Co nho/giu hien thi lua trong 3 giay */
 #define BIT_GIU_KHI         (1U << 3)   /* Co nho/giu hien thi khi trong 3 giay */
-#define BIT_MUTE            (1U << 4)
 #define BIT_UI_UPDATE       (1U << 5)
 #define BIT_LED_TICK        (1U << 6)
 #define BIT_CENTER_EVAL     (1U << 7)   /* Danh thuc vTaskXuLyTrungTam xu ly ngay */
@@ -77,5 +65,10 @@ typedef struct {
 
 #define BITS_LUA_MASK       (BIT_LUA | BIT_GIU_LUA)
 #define BITS_KHI_MASK       (BIT_KHI | BIT_GIU_KHI)
+
+/**
+ * @brief Dat lai bien dem su co (so_lan_su_co = 0) dung chung cho nut cung va App RainMaker.
+ */
+void app_reset_event_count(void);
 
 #endif /* APP_TYPES_H */

@@ -1,6 +1,5 @@
 dependencies:
   espressif/led_strip: ^3.0.0
-  espressif/esp_lcd_gc9a01: ^2.0.0
   espressif/esp_rainmaker: ^2.3.0
   espressif/network_provisioning: ^1.4.0
   espressif/qrcode: "*"

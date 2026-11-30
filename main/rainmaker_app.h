@@ -11,20 +11,24 @@
 typedef struct {
     TrangThaiHeThong_t *system_state;
     SemaphoreHandle_t state_mutex;
+    SemaphoreHandle_t alert_sem;
     EventGroupHandle_t alarm_event_group;
-    TimerHandle_t mute_timeout_timer;
     TimerHandle_t qr_timeout_timer;
 } rainmaker_app_ctx_t;
 
 /**
  * @brief Initialize ESP RainMaker Node/Device (7 parameters), BLE Provisioning,
- *        and launch vTaskRainMaker at low priority (Offline-First).
+ *        and launch vTaskRainMaker at Priority 1 (Offline-First).
  */
 esp_err_t rainmaker_app_start(const rainmaker_app_ctx_t *ctx);
 
 /**
- * @brief Shared non-blocking Wi-Fi reset request for both BOOT button (>=5s)
- *        and the RainMaker App "Disconnect WiFi" trigger.
+ * @brief Shared Wi-Fi reset executor (calls esp_rmaker_wifi_reset(0, 2) with NVS fallback).
+ */
+esp_err_t rainmaker_app_trigger_wifi_reset(void);
+
+/**
+ * @brief Non-blocking Wi-Fi reset request used from MQTT write callback.
  */
 void rainmaker_app_request_wifi_reset(void);
 

@@ -22,31 +22,43 @@
 #define PIN_LED_STRIP           GPIO_NUM_5
 #define SO_BONG_LED             8
 
-/* Nut nhan Mute tat coi tam thoi (nut BOOT ESP32-C3, keo len noi, Active-Low) */
-#define PIN_MUTE_BTN            GPIO_NUM_9
-#define MUTE_BTN_ACTIVE_LEVEL   0
+/* Nut nhan da chuc nang (nut BOOT ESP32-C3, keo len noi, Active-Low)
+ * 1 nhan: Reset EVENTS | 2 nhan lien tiep: Reset Wi-Fi */
+#define PIN_USER_BTN            GPIO_NUM_9
+#define USER_BTN_ACTIVE_LEVEL   0
 
 /* Cam bien khi MQ-9 tren ADC_UNIT_1 */
 #define ADC_UNIT_SENSORS        ADC_UNIT_1
 #define ADC_CH_MQ9              ADC_CHANNEL_0   /* GPIO0 tren ESP32-C3 */
 #define ADC_BITWIDTH_SENSORS    ADC_BITWIDTH_12
 
-/* Man hinh tron RGB GC9A01 (240x240, SPI) */
+/* Man hinh vuong 1.54" TFT ST7789 (240x240, SPI, ban 8 chan co CS) */
 #define LCD_SPI_HOST            SPI2_HOST
 #define LCD_H_RES               240
 #define LCD_V_RES               240
 #define LCD_PIXEL_CLOCK_HZ      (20 * 1000 * 1000)
 
-#define PIN_LCD_SCLK            GPIO_NUM_4
-#define PIN_LCD_MOSI            GPIO_NUM_6
-#define PIN_LCD_CS              GPIO_NUM_7
-#define PIN_LCD_DC              GPIO_NUM_8
-#define PIN_LCD_RST             GPIO_NUM_10
-#define PIN_LCD_BL              (-1)            /* Noi 3.3V truc tiep hoac doi sang GPIO */
+#define PIN_LCD_SCLK            GPIO_NUM_4      /* Noi chan SCL */
+#define PIN_LCD_MOSI            GPIO_NUM_6      /* Noi chan SDA */
+#define PIN_LCD_CS              GPIO_NUM_7      /* Noi chan CS */
+#define PIN_LCD_DC              GPIO_NUM_8      /* Noi chan DC */
+#define PIN_LCD_RST             GPIO_NUM_10     /* Noi chan RST */
+#define PIN_LCD_BL              (-1)            /* Noi chan BL len 3.3V truc tiep */
 
-/* Cau hinh mau GC9A01 (chinh neu module phan cung dao RGB/BGR hoac INVON) */
-#define LCD_RGB_ORDER           LCD_RGB_ELEMENT_ORDER_BGR
+/* Cau hinh mau IPS ST7789 1.54" (RGB + invert color = true de dung mau RGB565) */
+#define LCD_RGB_ORDER           LCD_RGB_ELEMENT_ORDER_RGB
 #define LCD_INVERT_COLORS       1
+
+/* Xoay chieu linh hoat cho ST7789 240x240 (RAM noi 240x320):
+ * - Mac dinh 0 deg (hang chan cam o canh TREN):
+ *     LCD_MIRROR_X = 0, LCD_MIRROR_Y = 0, LCD_X_GAP = 0, LCD_Y_GAP = 0
+ * - Neu lap nguoc 180 deg (hang chan cam quay xuong DUOI):
+ *     doi LCD_MIRROR_X = 1, LCD_MIRROR_Y = 1 va LCD_Y_GAP = 80 (bu offset 320 - 240)
+ */
+#define LCD_MIRROR_X            0
+#define LCD_MIRROR_Y            0
+#define LCD_X_GAP               0
+#define LCD_Y_GAP               0
 
 /* ========================================================================= *
  * 2. THONG SO CAM BIEN & NGUONG HYSTERESIS
@@ -72,32 +84,27 @@
 #define ALARM_HOLD_TIME_MS          3000        /* Giu canh bao lua & khi toi thieu 3 giay */
 #define EFFECT_PERIOD_WARNING_MS    500         /* Chu ky nhay Vang muc WARNING */
 #define EFFECT_PERIOD_DANGER_MS     200         /* Chu ky nhay Do muc DANGER */
-#define MUTE_DEBOUNCE_MS            50          /* Chong doi nut Mute */
-#define MUTE_TIMEOUT_MS             15000       /* Tu dong bat lai coi sau 15 giay */
-#define BOOT_RESET_HOLD_MS          5000        /* Giu nut BOOT >= 5s de reset Wi-Fi */
-#define BOOT_RESET_POLL_MS          50          /* Chu ky kiem tra giu nut BOOT */
+#define BTN_DEBOUNCE_MS             50          /* Chong doi nut nhan GPIO9 */
+#define BTN_DOUBLE_CLICK_MS         600         /* Khoang thoi gian cho nhan dup reset Wi-Fi */
 #define QR_DISPLAY_TIMEOUT_MS       90000       /* Tu dong an QR ve giao dien Local sau 90s */
 
 #define SENSOR_QUEUE_LEN            8
-#define LOG_SEM_MAX_COUNT           10
-#define LOG_RING_BUFFER_SIZE        10
+#define ALERT_SEM_MAX_COUNT         10
 
 /* Stack size (toi thieu 3072 - 6144 bytes/task) */
 #define TASK_STACK_FLAME            3072
 #define TASK_STACK_CENTER           4096
 #define TASK_STACK_MQ9              3072
-#define TASK_STACK_MUTE             3072
+#define TASK_STACK_BTN              3072
 #define TASK_STACK_LCD              6144
-#define TASK_STACK_LOG              3072
 #define TASK_STACK_RMAKER           6144
 
-/* Do uu tien cac Task */
+/* Do uu tien cac Task (6 Tasks tong cong) */
 #define TASK_PRIO_FLAME             5
 #define TASK_PRIO_CENTER            4
 #define TASK_PRIO_MQ9               3
-#define TASK_PRIO_MUTE              3
+#define TASK_PRIO_BTN               3
 #define TASK_PRIO_LCD               2
-#define TASK_PRIO_LOG               1
 #define TASK_PRIO_RMAKER            1
 
 /* ========================================================================= *

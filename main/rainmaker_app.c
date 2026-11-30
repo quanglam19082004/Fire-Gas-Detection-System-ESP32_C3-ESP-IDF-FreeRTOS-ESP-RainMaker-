@@ -37,8 +37,8 @@ static esp_rmaker_param_t *s_param_status = NULL;
 static esp_rmaker_param_t *s_param_flame = NULL;
 static esp_rmaker_param_t *s_param_gas_ppm = NULL;
 static esp_rmaker_param_t *s_param_incidents = NULL;
-static esp_rmaker_param_t *s_param_mute = NULL;
 static esp_rmaker_param_t *s_param_gas_threshold = NULL;
+static esp_rmaker_param_t *s_param_reset_events = NULL;
 static esp_rmaker_param_t *s_param_disconnect_wifi = NULL;
 
 static char s_prov_name[20] = {0};
@@ -127,15 +127,8 @@ static void prv_set_cloud_online(bool online)
     }
 }
 
-static void prv_execute_wifi_reset_sequence(void)
+esp_err_t rainmaker_app_trigger_wifi_reset(void)
 {
-    /* Wait briefly so GC9A01 paints "WIFI RESET / REBOOTING..." and MQTT sends ACK */
-    vTaskDelay(pdMS_TO_TICKS(150));
-
-    DieuKhienBuzzer(true);
-    vTaskDelay(pdMS_TO_TICKS(180));
-    DieuKhienBuzzer(false);
-
     esp_err_t err = esp_rmaker_wifi_reset(0, 2);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "esp_rmaker_wifi_reset failed (%s), falling back to esp_wifi_restore + restart",
@@ -144,6 +137,7 @@ static void prv_execute_wifi_reset_sequence(void)
         vTaskDelay(pdMS_TO_TICKS(500));
         esp_restart();
     }
+    return err;
 }
 
 void rainmaker_app_request_wifi_reset(void)
@@ -171,7 +165,15 @@ void rainmaker_app_request_wifi_reset(void)
 
     /* Offline-First fallback if RainMaker task was not started */
     if (s_rmaker_task_handle == NULL) {
-        prv_execute_wifi_reset_sequence();
+        vTaskDelay(pdMS_TO_TICKS(150));
+        DieuKhienBuzzer(true);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        DieuKhienBuzzer(false);
+        vTaskDelay(pdMS_TO_TICKS(80));
+        DieuKhienBuzzer(true);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        DieuKhienBuzzer(false);
+        rainmaker_app_trigger_wifi_reset();
     }
 }
 
@@ -187,34 +189,6 @@ static esp_err_t prv_rmaker_write_cb(const esp_rmaker_device_t *device,
     const char *src_str = (ctx != NULL) ? esp_rmaker_device_cb_src_to_str(ctx->src) : "UNKNOWN";
     const char *param_name = esp_rmaker_param_get_name(param);
     ESP_LOGI(TAG, "Write command from %s -> %s", src_str, (param_name != NULL) ? param_name : "(null)");
-
-    if (param == s_param_mute) {
-        bool mute_req = (val.type == RMAKER_VAL_TYPE_BOOLEAN) ? val.val.b : (val.val.i != 0);
-
-        if (s_ctx.state_mutex != NULL && s_ctx.system_state != NULL &&
-            xSemaphoreTake(s_ctx.state_mutex, portMAX_DELAY) == pdTRUE) {
-            s_ctx.system_state->is_muted = mute_req;
-            xSemaphoreGive(s_ctx.state_mutex);
-        }
-
-        if (s_ctx.alarm_event_group != NULL) {
-            if (mute_req) {
-                xEventGroupSetBits(s_ctx.alarm_event_group, BIT_MUTE);
-                if (s_ctx.mute_timeout_timer != NULL) {
-                    xTimerReset(s_ctx.mute_timeout_timer, 0);
-                }
-            } else {
-                xEventGroupClearBits(s_ctx.alarm_event_group, BIT_MUTE);
-                if (s_ctx.mute_timeout_timer != NULL) {
-                    xTimerStop(s_ctx.mute_timeout_timer, 0);
-                }
-            }
-            xEventGroupSetBits(s_ctx.alarm_event_group, BIT_CENTER_EVAL | BIT_UI_UPDATE | BIT_CLOUD_SYNC);
-        }
-
-        esp_rmaker_param_update_and_report(param, esp_rmaker_bool(mute_req));
-        return ESP_OK;
-    }
 
     if (param == s_param_gas_threshold) {
         float req_val = RMAKER_GAS_THRESHOLD_DEF;
@@ -232,6 +206,19 @@ static esp_err_t prv_rmaker_write_cb(const esp_rmaker_device_t *device,
 
         prv_apply_gas_threshold(req_val);
         esp_rmaker_param_update_and_report(param, esp_rmaker_float(req_val));
+        return ESP_OK;
+    }
+
+    if (param == s_param_reset_events) {
+        bool triggered = (val.type == RMAKER_VAL_TYPE_BOOLEAN) ? val.val.b : (val.val.i != 0);
+        esp_rmaker_param_update_and_report(param, esp_rmaker_bool(false));
+        if (triggered) {
+            ESP_LOGI(TAG, "App requested Reset Events -> resetting Incident Count to 0");
+            app_reset_event_count();
+            if (s_param_incidents != NULL) {
+                esp_rmaker_param_update_and_report(s_param_incidents, esp_rmaker_int(0));
+            }
+        }
         return ESP_OK;
     }
 
@@ -356,7 +343,16 @@ static void vTaskRainMaker(void *pvParameters)
         );
 
         if ((wake_bits & BIT_WIFI_RESET_REQ) != 0U) {
-            prv_execute_wifi_reset_sequence();
+            /* Wait briefly so GC9A01 paints "WIFI RESET / REBOOTING..." and MQTT sends ACK */
+            vTaskDelay(pdMS_TO_TICKS(150));
+            DieuKhienBuzzer(true);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            DieuKhienBuzzer(false);
+            vTaskDelay(pdMS_TO_TICKS(80));
+            DieuKhienBuzzer(true);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            DieuKhienBuzzer(false);
+            rainmaker_app_trigger_wifi_reset();
             continue;
         }
 
@@ -385,7 +381,6 @@ static void vTaskRainMaker(void *pvParameters)
         bool ppm_changed   = force || (fabsf(snap.ppm - last_reported.ppm) >= RMAKER_PPM_REPORT_DELTA) ||
                              (periodic_due && fabsf(snap.ppm - last_reported.ppm) >= 0.1f);
         bool cnt_changed   = force || (snap.so_lan_su_co != last_reported.so_lan_su_co);
-        bool mute_changed  = force || (snap.is_muted != last_reported.is_muted);
 
         bool any_update = false;
 
@@ -405,10 +400,6 @@ static void vTaskRainMaker(void *pvParameters)
             esp_rmaker_param_update(s_param_incidents, esp_rmaker_int((int)snap.so_lan_su_co));
             any_update = true;
         }
-        if (mute_changed && s_param_mute != NULL) {
-            esp_rmaker_param_update(s_param_mute, esp_rmaker_bool(snap.is_muted));
-            any_update = true;
-        }
 
         if (any_update) {
             if (esp_rmaker_report_updated_params() == ESP_OK) {
@@ -423,8 +414,15 @@ static void vTaskRainMaker(void *pvParameters)
             last_periodic_tick = now;
         }
 
-        /* Push Alert: 20s cooldown at same severity, immediate bypass when escalating to DANGER */
-        if (snap.muc_canh_bao != MUC_AN_TOAN) {
+        /* Drain all pending incidents accumulated in Counting Semaphore xAlertSem */
+        uint32_t pending_alerts = 0;
+        if (s_ctx.alert_sem != NULL) {
+            while (xSemaphoreTake(s_ctx.alert_sem, 0) == pdTRUE) {
+                pending_alerts++;
+            }
+        }
+
+        if (pending_alerts == 1U) {
             bool cooldown_ok = (!has_alerted) ||
                                ((now - last_alert_tick) >= pdMS_TO_TICKS(RMAKER_ALERT_COOLDOWN_MS));
             bool escalated = (snap.muc_canh_bao == MUC_NGUY_HIEM) &&
@@ -435,9 +433,13 @@ static void vTaskRainMaker(void *pvParameters)
                 if (snap.muc_canh_bao == MUC_NGUY_HIEM) {
                     snprintf(alert_msg, sizeof(alert_msg),
                              "DANGER: Flame detected! Gas: %.1f ppm", snap.ppm);
-                } else {
+                } else if (snap.muc_canh_bao == MUC_CANH_BAO) {
                     snprintf(alert_msg, sizeof(alert_msg),
                              "WARNING: High gas level (%.1f ppm)", snap.ppm);
+                } else {
+                    snprintf(alert_msg, sizeof(alert_msg),
+                             "ALERT (1 event): Status=%s, Gas=%.1f ppm",
+                             prv_level_to_rmaker_str(snap.muc_canh_bao), snap.ppm);
                 }
 
                 if (esp_rmaker_raise_alert(alert_msg) == ESP_OK) {
@@ -447,7 +449,23 @@ static void vTaskRainMaker(void *pvParameters)
                     last_alert_level = snap.muc_canh_bao;
                 }
             }
-        } else {
+        } else if (pending_alerts > 1U) {
+            char alert_msg[ESP_RMAKER_MAX_ALERT_LEN];
+            snprintf(alert_msg, sizeof(alert_msg),
+                     "ALERT (%lu events): Status=%s, Gas=%.1f ppm",
+                     (unsigned long)pending_alerts,
+                     prv_level_to_rmaker_str(snap.muc_canh_bao),
+                     snap.ppm);
+
+            if (esp_rmaker_raise_alert(alert_msg) == ESP_OK) {
+                ESP_LOGW(TAG, "Aggregated Push Alert sent: %s", alert_msg);
+                has_alerted = true;
+                last_alert_tick = now;
+                last_alert_level = snap.muc_canh_bao;
+            }
+        }
+
+        if (snap.muc_canh_bao == MUC_AN_TOAN) {
             last_alert_level = MUC_AN_TOAN;
         }
     }
@@ -456,7 +474,8 @@ static void vTaskRainMaker(void *pvParameters)
 esp_err_t rainmaker_app_start(const rainmaker_app_ctx_t *ctx)
 {
     ESP_RETURN_ON_FALSE(ctx != NULL && ctx->system_state != NULL &&
-                        ctx->state_mutex != NULL && ctx->alarm_event_group != NULL,
+                        ctx->state_mutex != NULL && ctx->alert_sem != NULL &&
+                        ctx->alarm_event_group != NULL,
                         ESP_ERR_INVALID_ARG, TAG, "Invalid RainMaker context");
 
     s_ctx = *ctx;
@@ -511,10 +530,6 @@ esp_err_t rainmaker_app_start(const rainmaker_app_ctx_t *ctx)
     s_param_gas_ppm = esp_rmaker_param_create("Gas Level (ppm)", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ);
     s_param_incidents = esp_rmaker_param_create("Incident Count", NULL, esp_rmaker_int(0), PROP_FLAG_READ);
 
-    s_param_mute = esp_rmaker_param_create("Mute Buzzer", NULL, esp_rmaker_bool(false),
-                                           PROP_FLAG_READ | PROP_FLAG_WRITE);
-    esp_rmaker_param_add_ui_type(s_param_mute, ESP_RMAKER_UI_TOGGLE);
-
     s_param_gas_threshold = esp_rmaker_param_create("Gas Threshold (ppm)", NULL,
                                                     esp_rmaker_float(RMAKER_GAS_THRESHOLD_DEF),
                                                     PROP_FLAG_READ | PROP_FLAG_WRITE | PROP_FLAG_PERSIST);
@@ -523,6 +538,10 @@ esp_err_t rainmaker_app_start(const rainmaker_app_ctx_t *ctx)
                                 esp_rmaker_float(RMAKER_GAS_THRESHOLD_MIN),
                                 esp_rmaker_float(RMAKER_GAS_THRESHOLD_MAX),
                                 esp_rmaker_float(RMAKER_GAS_THRESHOLD_STEP));
+
+    s_param_reset_events = esp_rmaker_param_create("Reset Events", NULL, esp_rmaker_bool(false),
+                                                   PROP_FLAG_READ | PROP_FLAG_WRITE);
+    esp_rmaker_param_add_ui_type(s_param_reset_events, ESP_RMAKER_UI_TRIGGER);
 
     s_param_disconnect_wifi = esp_rmaker_param_create("Disconnect WiFi", NULL, esp_rmaker_bool(false),
                                                       PROP_FLAG_READ | PROP_FLAG_WRITE);
@@ -533,8 +552,8 @@ esp_err_t rainmaker_app_start(const rainmaker_app_ctx_t *ctx)
     ESP_RETURN_ON_ERROR(esp_rmaker_device_add_param(s_device, s_param_flame), TAG, "add Flame Detected failed");
     ESP_RETURN_ON_ERROR(esp_rmaker_device_add_param(s_device, s_param_gas_ppm), TAG, "add Gas Level failed");
     ESP_RETURN_ON_ERROR(esp_rmaker_device_add_param(s_device, s_param_incidents), TAG, "add Incident Count failed");
-    ESP_RETURN_ON_ERROR(esp_rmaker_device_add_param(s_device, s_param_mute), TAG, "add Mute Buzzer failed");
     ESP_RETURN_ON_ERROR(esp_rmaker_device_add_param(s_device, s_param_gas_threshold), TAG, "add Gas Threshold failed");
+    ESP_RETURN_ON_ERROR(esp_rmaker_device_add_param(s_device, s_param_reset_events), TAG, "add Reset Events failed");
     ESP_RETURN_ON_ERROR(esp_rmaker_device_add_param(s_device, s_param_disconnect_wifi), TAG, "add Disconnect WiFi failed");
 
     esp_rmaker_param_val_t *persisted_thr = esp_rmaker_param_get_val(s_param_gas_threshold);

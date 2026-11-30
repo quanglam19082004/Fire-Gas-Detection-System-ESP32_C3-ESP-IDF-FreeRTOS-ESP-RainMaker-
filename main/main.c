@@ -15,50 +15,44 @@
 #include "app_types.h"
 #include "sensor_adc.h"
 #include "led_buzzer.h"
-#include "display_gc9a01.h"
+#include "display_st7789.h"
 #include "rainmaker_app.h"
 
-static const char *TAG = "HE_THONG_BAO_CHAY";
+static const char *TAG = "FIRE_ALARM_SYS";
 
 /* ========================================================================= *
- * TAI NGUYEN FREERTOS
+ * TAI NGUYEN FREERTOS (7 CO CHE: 6 TASKS, QUEUE, TIMERS, SEM, MUTEX, EG, NOTIFY)
  * ========================================================================= */
 static TaskHandle_t xTaskLuaHandle = NULL;
 static QueueHandle_t xSensorQueue = NULL;
 static SemaphoreHandle_t xStateMutex = NULL;
-static SemaphoreHandle_t xMuteBtnSem = NULL;
-static SemaphoreHandle_t xLogEventSem = NULL;
+static SemaphoreHandle_t xBtnSem = NULL;
+static SemaphoreHandle_t xAlertSem = NULL;
 static EventGroupHandle_t xBootSyncGroup = NULL;
 static EventGroupHandle_t xAlarmEventGroup = NULL;
 
 static TimerHandle_t xTimerGiuLua = NULL;
 static TimerHandle_t xTimerGiuKhi = NULL;
 static TimerHandle_t xTimerHieuUng = NULL;
-static TimerHandle_t xTimerDebounceMute = NULL;
-static TimerHandle_t xTimerMuteTimeout = NULL;
+static TimerHandle_t xTimerDebounceBtn = NULL;
 static TimerHandle_t xTimerQrTimeout = NULL;
 
 /* ========================================================================= *
- * DU LIEU CHIA SE & RING-BUFFER LOG SU CO (BAO VE BOI xStateMutex)
+ * DU LIEU CHIA SE (BAO VE BOI xStateMutex)
  * ========================================================================= */
 static TrangThaiHeThong_t s_system_state = {0};
-static TickType_t s_tick_lua_cuoi = 0;
-static TickType_t s_tick_khi_cuoi = 0;
+static volatile bool s_manual_beep_active = false;
 
-static SuCoLogEntry_t s_log_ring[LOG_RING_BUFFER_SIZE];
-static uint32_t s_log_head = 0;
-static uint32_t s_log_total_stored = 0;
-static uint32_t s_pending_read_idx = 0;
-static uint32_t s_pending_count = 0;
-
-static const char *level_to_str(MucCanhBao_t level)
+void app_reset_event_count(void)
 {
-    switch (level) {
-        case MUC_AN_TOAN:   return "SAFE";
-        case MUC_CANH_BAO:  return "WARNING";
-        case MUC_NGUY_HIEM: return "DANGER";
-        default:            return "UNKNOWN";
+    if (xStateMutex != NULL && xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
+        s_system_state.so_lan_su_co = 0;
+        xSemaphoreGive(xStateMutex);
     }
+    if (xAlarmEventGroup != NULL) {
+        xEventGroupSetBits(xAlarmEventGroup, BIT_UI_UPDATE | BIT_CLOUD_SYNC);
+    }
+    ESP_LOGI(TAG, "Event counter (EVENTS / Incident Count) reset to 0");
 }
 
 /* ========================================================================= *
@@ -74,12 +68,12 @@ static void flame_gpio_isr_handler(void *arg)
     }
 }
 
-static void mute_gpio_isr_handler(void *arg)
+static void btn_gpio_isr_handler(void *arg)
 {
     (void)arg;
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    if (xTimerDebounceMute != NULL) {
-        xTimerResetFromISR(xTimerDebounceMute, &xHigherPriorityTaskWoken);
+    if (xTimerDebounceBtn != NULL) {
+        xTimerResetFromISR(xTimerDebounceBtn, &xHigherPriorityTaskWoken);
         portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
     }
 }
@@ -113,19 +107,12 @@ static void prvTimerHieuUngCallback(TimerHandle_t xTimer)
     xEventGroupSetBits(xAlarmEventGroup, BIT_LED_TICK);
 }
 
-static void prvTimerDebounceMuteCallback(TimerHandle_t xTimer)
+static void prvTimerDebounceBtnCallback(TimerHandle_t xTimer)
 {
     (void)xTimer;
-    if (gpio_get_level(PIN_MUTE_BTN) == MUTE_BTN_ACTIVE_LEVEL) {
-        (void)xSemaphoreGive(xMuteBtnSem);
+    if (gpio_get_level(PIN_USER_BTN) == USER_BTN_ACTIVE_LEVEL) {
+        (void)xSemaphoreGive(xBtnSem);
     }
-}
-
-static void prvTimerMuteTimeoutCallback(TimerHandle_t xTimer)
-{
-    (void)xTimer;
-    xEventGroupClearBits(xAlarmEventGroup, BIT_MUTE);
-    xEventGroupSetBits(xAlarmEventGroup, BIT_CENTER_EVAL | BIT_UI_UPDATE | BIT_CLOUD_SYNC);
 }
 
 static void prvTimerQrTimeoutCallback(TimerHandle_t xTimer)
@@ -151,13 +138,9 @@ static void vTaskXuLyLua(void *pvParameters)
 
     bool last_flame = (gpio_get_level(PIN_FLAME_SENSOR) == FLAME_ACTIVE_LEVEL);
     if (last_flame) {
-        if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
-            s_tick_lua_cuoi = xTaskGetTickCount();
-            xSemaphoreGive(xStateMutex);
-        }
         xTimerReset(xTimerGiuLua, 0);
         xEventGroupSetBits(xAlarmEventGroup, BIT_LUA | BIT_GIU_LUA | BIT_CENTER_EVAL);
-        ESP_LOGW(TAG, "Cam bien lua: PHAT HIEN LUA ngay khi vao che do giam sat!");
+        ESP_LOGW(TAG, "Flame sensor: FIRE detected on boot!");
     }
 
     for (;;) {
@@ -165,25 +148,17 @@ static void vTaskXuLyLua(void *pvParameters)
 
         /* Doc ngay muc GPIO de bat kip tia lua loe nhanh */
         if (gpio_get_level(PIN_FLAME_SENSOR) == FLAME_ACTIVE_LEVEL) {
-            if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
-                s_tick_lua_cuoi = xTaskGetTickCount();
-                xSemaphoreGive(xStateMutex);
-            }
             xTimerReset(xTimerGiuLua, 0);
             xEventGroupSetBits(xAlarmEventGroup, BIT_LUA | BIT_GIU_LUA | BIT_CENTER_EVAL);
             if (!last_flame) {
                 last_flame = true;
-                ESP_LOGW(TAG, "Cam bien lua: PHAT HIEN LUA (giu hien thi %d ms)!", ALARM_HOLD_TIME_MS);
+                ESP_LOGW(TAG, "Flame sensor: FIRE DETECTED (hold %d ms)!", ALARM_HOLD_TIME_MS);
             }
             vTaskDelay(pdMS_TO_TICKS(FLAME_DEBOUNCE_MS));
         } else {
             /* Loc nhieu ngan truoc khi xoa BIT_LUA tuc thoi; TUYET DOI khong xoa BIT_GIU_LUA */
             vTaskDelay(pdMS_TO_TICKS(FLAME_DEBOUNCE_MS));
             if (gpio_get_level(PIN_FLAME_SENSOR) == FLAME_ACTIVE_LEVEL) {
-                if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
-                    s_tick_lua_cuoi = xTaskGetTickCount();
-                    xSemaphoreGive(xStateMutex);
-                }
                 xTimerReset(xTimerGiuLua, 0);
                 xEventGroupSetBits(xAlarmEventGroup, BIT_LUA | BIT_GIU_LUA | BIT_CENTER_EVAL);
                 last_flame = true;
@@ -192,7 +167,7 @@ static void vTaskXuLyLua(void *pvParameters)
                 xTimerReset(xTimerGiuLua, 0);
                 xEventGroupClearBits(xAlarmEventGroup, BIT_LUA);
                 xEventGroupSetBits(xAlarmEventGroup, BIT_CENTER_EVAL);
-                ESP_LOGI(TAG, "Cam bien lua: Tia lua tat (giu canh bao %d ms)", ALARM_HOLD_TIME_MS);
+                ESP_LOGI(TAG, "Flame sensor: Flame cleared (holding alarm %d ms)", ALARM_HOLD_TIME_MS);
             }
         }
     }
@@ -205,7 +180,7 @@ static void vTaskDocCamBienKhi(void *pvParameters)
 {
     (void)pvParameters;
 
-    ESP_LOGI(TAG, "Dang lam nong cam bien khi MQ-9 (%d ms)...", PREHEAT_TIME_MS);
+    ESP_LOGI(TAG, "Pre-heating MQ-9 gas sensor (%d ms)...", PREHEAT_TIME_MS);
     vTaskDelay(pdMS_TO_TICKS(PREHEAT_TIME_MS));
 
     xEventGroupSync(xBootSyncGroup, BOOT_BIT_MQ9, BOOT_BITS_ALL, portMAX_DELAY);
@@ -240,7 +215,7 @@ static void vTaskDocCamBienKhi(void *pvParameters)
             if (xQueueSend(xSensorQueue, &msg, pdMS_TO_TICKS(20)) == pdPASS) {
                 xEventGroupSetBits(xAlarmEventGroup, BIT_CENTER_EVAL);
             } else {
-                ESP_LOGW(TAG, "xSensorQueue day khi gui du lieu MQ-9");
+                ESP_LOGW(TAG, "xSensorQueue full when sending MQ-9 data");
             }
         }
 
@@ -249,64 +224,72 @@ static void vTaskDocCamBienKhi(void *pvParameters)
 }
 
 /* ========================================================================= *
- * TASK 3 (Priority 3): XU LY NUT NHAN BOOT / MUTE (<3s MUTE, >=5s RESET WIFI)
+ * TASK 3 (Priority 3): XU LY NUT NHAN (1 NHAN: RESET EVENTS | 2 NHAN: RESET WIFI)
  * ========================================================================= */
-static void vTaskXuLyNutMute(void *pvParameters)
+static void vTaskXuLyNutNhan(void *pvParameters)
 {
     (void)pvParameters;
 
     xEventGroupWaitBits(xAlarmEventGroup, BIT_BOOT_DONE, pdFALSE, pdTRUE, portMAX_DELAY);
-    gpio_set_intr_type(PIN_MUTE_BTN, GPIO_INTR_NEGEDGE);
-    gpio_intr_enable(PIN_MUTE_BTN);
+    gpio_set_intr_type(PIN_USER_BTN, GPIO_INTR_NEGEDGE);
+    gpio_intr_enable(PIN_USER_BTN);
 
     for (;;) {
-        if (xSemaphoreTake(xMuteBtnSem, portMAX_DELAY) == pdTRUE) {
-            gpio_intr_disable(PIN_MUTE_BTN);
-
-            uint32_t held_ms = MUTE_DEBOUNCE_MS;
-            bool reset_triggered = false;
-
-            while (gpio_get_level(PIN_MUTE_BTN) == MUTE_BTN_ACTIVE_LEVEL) {
-                if (held_ms >= BOOT_RESET_HOLD_MS) {
-                    reset_triggered = true;
-                    break;
-                }
-                vTaskDelay(pdMS_TO_TICKS(BOOT_RESET_POLL_MS));
-                held_ms += BOOT_RESET_POLL_MS;
-            }
-
-            if (reset_triggered) {
-                ESP_LOGW(TAG, "BOOT button held >= %d ms: Requesting Wi-Fi reset & reboot!", BOOT_RESET_HOLD_MS);
-                rainmaker_app_request_wifi_reset();
-
-                while (gpio_get_level(PIN_MUTE_BTN) == MUTE_BTN_ACTIVE_LEVEL) {
-                    vTaskDelay(pdMS_TO_TICKS(50));
-                }
-            } else if (held_ms < 3000U) {
-                EventBits_t bits = xEventGroupGetBits(xAlarmEventGroup);
-                bool currently_muted = (bits & BIT_MUTE) != 0U;
-
-                if (currently_muted) {
-                    xEventGroupClearBits(xAlarmEventGroup, BIT_MUTE);
-                    xTimerStop(xTimerMuteTimeout, 0);
-                    ESP_LOGI(TAG, "Nut Mute: Da TAT che do Mute (coi hoat dong binh thuong)");
-                } else {
-                    xEventGroupSetBits(xAlarmEventGroup, BIT_MUTE);
-                    xTimerReset(xTimerMuteTimeout, 0);
-                    ESP_LOGI(TAG, "Nut Mute: Da BAT che do Mute tam thoi (%d ms)", MUTE_TIMEOUT_MS);
+        if (xSemaphoreTake(xBtnSem, portMAX_DELAY) == pdTRUE) {
+            if (xSemaphoreTake(xBtnSem, pdMS_TO_TICKS(BTN_DOUBLE_CLICK_MS)) == pdTRUE) {
+                /* NHAN 2 LAN LIEN TIEP -> RESET WIFI */
+                gpio_intr_disable(PIN_USER_BTN);
+                while (xSemaphoreTake(xBtnSem, 0) == pdTRUE) {
+                    /* Xoa su kien du tranh nhan thua lan 3 */
                 }
 
-                xEventGroupSetBits(xAlarmEventGroup, BIT_CENTER_EVAL | BIT_UI_UPDATE | BIT_CLOUD_SYNC);
+                ESP_LOGW(TAG, "User button double-pressed -> Resetting Wi-Fi & rebooting!");
+
+                if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
+                    s_system_state.wifi_resetting = true;
+                    s_system_state.qr_display_active = false;
+                    xSemaphoreGive(xStateMutex);
+                }
+                if (xTimerQrTimeout != NULL) {
+                    xTimerStop(xTimerQrTimeout, 0);
+                }
+                xEventGroupSetBits(xAlarmEventGroup, BIT_WIFI_RESETTING | BIT_UI_UPDATE);
+
+                /* Cho LCD ve thong bao va keu 2 tieng bip ngan xac nhan */
+                vTaskDelay(pdMS_TO_TICKS(80));
+                s_manual_beep_active = true;
+                DieuKhienBuzzer(true);
+                vTaskDelay(pdMS_TO_TICKS(100));
+                DieuKhienBuzzer(false);
+                vTaskDelay(pdMS_TO_TICKS(80));
+                DieuKhienBuzzer(true);
+                vTaskDelay(pdMS_TO_TICKS(100));
+                DieuKhienBuzzer(false);
+                s_manual_beep_active = false;
+
+                rainmaker_app_trigger_wifi_reset();
+
+                /* Cho reboot trong 2s, khong nhan lai cho den khi xong */
+                vTaskDelay(pdMS_TO_TICKS(3000));
+                gpio_intr_enable(PIN_USER_BTN);
             } else {
-                ESP_LOGI(TAG, "Nhan giu %lu ms: Bo qua (giu >= %d ms de reset Wi-Fi)",
-                         (unsigned long)held_ms, BOOT_RESET_HOLD_MS);
-            }
+                /* NHAN 1 LAN -> RESET BIEN DEM SU KIEN (EVENTS) VE 0 */
+                ESP_LOGI(TAG, "User button single-pressed -> Resetting EVENTS counter to 0");
+                app_reset_event_count();
 
-            while (xSemaphoreTake(xMuteBtnSem, 0) == pdTRUE) {
-                /* Xoa semaphore du neu phat sinh nhieu nha phim */
+                MucCanhBao_t level = MUC_AN_TOAN;
+                if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
+                    level = s_system_state.muc_canh_bao;
+                    xSemaphoreGive(xStateMutex);
+                }
+                if (level == MUC_AN_TOAN) {
+                    s_manual_beep_active = true;
+                    DieuKhienBuzzer(true);
+                    vTaskDelay(pdMS_TO_TICKS(80));
+                    DieuKhienBuzzer(false);
+                    s_manual_beep_active = false;
+                }
             }
-            vTaskDelay(pdMS_TO_TICKS(30));
-            gpio_intr_enable(PIN_MUTE_BTN);
         }
     }
 }
@@ -323,14 +306,12 @@ static void vTaskXuLyTrungTam(void *pvParameters)
     led_buzzer_set_led(LED_COLOR_GREEN);
     DieuKhienBuzzer(false);
     xEventGroupSetBits(xAlarmEventGroup, BIT_UI_UPDATE);
-    ESP_LOGI(TAG, "He thong buoc vao che do giam sat (MQ-9 + Cam bien lua)!");
+    ESP_LOGI(TAG, "System entering monitoring mode (MQ-9 + Flame sensor)!");
 
     float cur_ppm = 0.0f;
     float prev_sync_ppm = 0.0f;
-    bool prev_co_lua_tuc_thoi = false;
     bool prev_co_lua = false;
     bool prev_co_khi = false;
-    bool prev_muted = false;
     bool blink_on = false;
     MucCanhBao_t prev_level = MUC_AN_TOAN;
 
@@ -352,10 +333,6 @@ static void vTaskXuLyTrungTam(void *pvParameters)
                 if (msg.bNguyHiem) {
                     xEventGroupSetBits(xAlarmEventGroup, BIT_KHI | BIT_GIU_KHI);
                     xTimerReset(xTimerGiuKhi, 0);
-                    if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
-                        s_tick_khi_cuoi = xTaskGetTickCount();
-                        xSemaphoreGive(xStateMutex);
-                    }
                 } else {
                     xEventGroupClearBits(xAlarmEventGroup, BIT_KHI);
                 }
@@ -369,7 +346,6 @@ static void vTaskXuLyTrungTam(void *pvParameters)
         bool co_khi_tuc_thoi = (bits & BIT_KHI) != 0U;
         bool nho_lua = (bits & BIT_GIU_LUA) != 0U;
         bool nho_khi = (bits & BIT_GIU_KHI) != 0U;
-        bool is_muted = (bits & BIT_MUTE) != 0U;
 
         /* Lam tuoi timer giu neu cam bien van dang kich hoat lien tuc */
         if ((wake_bits & BIT_CENTER_EVAL) != 0U) {
@@ -399,51 +375,30 @@ static void vTaskXuLyTrungTam(void *pvParameters)
             effective_level = MUC_CANH_BAO;    /* Chi co khi doc -> WARNING */
         }
 
-        /* 4. Xac dinh su kien can ghi log qua Counting Semaphore */
-        bool new_flame = (co_lua_tuc_thoi && !prev_co_lua_tuc_thoi) || (co_lua && !prev_co_lua);
+        /* 4. Phat hien su co moi (SAFE -> WARNING/DANGER) hoac leo thang (WARNING -> DANGER) */
         bool enter_warning = (effective_level == MUC_CANH_BAO && prev_level == MUC_AN_TOAN);
         bool enter_danger = (effective_level == MUC_NGUY_HIEM && prev_level != MUC_NGUY_HIEM);
-        bool should_log = (enter_warning || enter_danger || new_flame);
+        bool new_incident = (enter_warning || enter_danger);
 
-        /* 5. Cap nhat trang thai dung chung duoc bao ve bang xStateMutex */
+        /* 5. Cap nhat trang thai dung chung & so_lan_su_co duoi xStateMutex */
         if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
-            TickType_t now_tick = xTaskGetTickCount();
-            (void)s_tick_lua_cuoi;
-            (void)s_tick_khi_cuoi;
-
             s_system_state.ppm = cur_ppm;
             s_system_state.co_lua = co_lua;
             s_system_state.co_khi = co_khi;
             s_system_state.muc_canh_bao = effective_level;
-            s_system_state.is_muted = is_muted;
 
-            if (should_log) {
+            if (new_incident) {
                 s_system_state.so_lan_su_co++;
-                s_log_ring[s_log_head].incident_id = s_system_state.so_lan_su_co;
-                s_log_ring[s_log_head].timestamp_ticks = now_tick;
-                s_log_ring[s_log_head].muc_canh_bao = effective_level;
-                s_log_ring[s_log_head].co_lua = co_lua;
-                s_log_ring[s_log_head].co_khi = co_khi;
-                s_log_ring[s_log_head].ppm = cur_ppm;
-
-                s_log_head = (s_log_head + 1U) % LOG_RING_BUFFER_SIZE;
-                if (s_log_total_stored < LOG_RING_BUFFER_SIZE) {
-                    s_log_total_stored++;
-                }
-                if (s_pending_count < LOG_RING_BUFFER_SIZE) {
-                    s_pending_count++;
-                } else {
-                    s_pending_read_idx = (s_pending_read_idx + 1U) % LOG_RING_BUFFER_SIZE;
-                }
             }
             xSemaphoreGive(xStateMutex);
         }
 
-        if (should_log) {
-            (void)xSemaphoreGive(xLogEventSem);
+        /* Day su co moi vao Counting Semaphore xAlertSem cho vTaskRainMaker */
+        if (new_incident) {
+            (void)xSemaphoreGive(xAlertSem);
         }
 
-        /* 6. Dieu khien hieu ung LED Strip & Buzzer qua xTimerHieuUng */
+        /* 6. Dieu khien hieu ung LED Strip & Buzzer truc tiep (khong qua Mute) */
         if (effective_level != prev_level) {
             if (effective_level == MUC_AN_TOAN) {
                 if (xTimerIsTimerActive(xTimerHieuUng) != pdFALSE) {
@@ -451,20 +406,22 @@ static void vTaskXuLyTrungTam(void *pvParameters)
                 }
                 blink_on = false;
                 led_buzzer_set_led(LED_COLOR_GREEN);
-                DieuKhienBuzzer(false);
-                ESP_LOGI(TAG, "Trang thai -> AN TOAN");
+                if (!s_manual_beep_active && ((bits & BIT_WIFI_RESETTING) == 0U)) {
+                    DieuKhienBuzzer(false);
+                }
+                ESP_LOGI(TAG, "Status -> SAFE");
             } else if (effective_level == MUC_CANH_BAO) {
                 blink_on = true;
                 xTimerChangePeriod(xTimerHieuUng, pdMS_TO_TICKS(EFFECT_PERIOD_WARNING_MS), 0);
                 led_buzzer_set_led(LED_COLOR_YELLOW);
-                DieuKhienBuzzer(!is_muted);
-                ESP_LOGW(TAG, "Trang thai -> CANH BAO (WARNING)");
+                DieuKhienBuzzer(true);
+                ESP_LOGW(TAG, "Status -> WARNING");
             } else {
                 blink_on = true;
                 xTimerChangePeriod(xTimerHieuUng, pdMS_TO_TICKS(EFFECT_PERIOD_DANGER_MS), 0);
                 led_buzzer_set_led(LED_COLOR_RED);
-                DieuKhienBuzzer(!is_muted);
-                ESP_LOGE(TAG, "Trang thai -> NGUY HIEM (DANGER)!");
+                DieuKhienBuzzer(true);
+                ESP_LOGE(TAG, "Status -> DANGER!");
             }
         } else {
             if (((wake_bits & BIT_LED_TICK) != 0U) && (effective_level != MUC_AN_TOAN)) {
@@ -473,24 +430,23 @@ static void vTaskXuLyTrungTam(void *pvParameters)
 
             if (effective_level == MUC_AN_TOAN) {
                 led_buzzer_set_led(LED_COLOR_GREEN);
-                if ((bits & BIT_WIFI_RESETTING) == 0U) {
+                if (!s_manual_beep_active && ((bits & BIT_WIFI_RESETTING) == 0U)) {
                     DieuKhienBuzzer(false);
                 }
             } else if (effective_level == MUC_CANH_BAO) {
                 led_buzzer_set_led(blink_on ? LED_COLOR_YELLOW : LED_COLOR_OFF);
-                DieuKhienBuzzer((!is_muted) && blink_on);
+                DieuKhienBuzzer(blink_on);
             } else {
                 led_buzzer_set_led(blink_on ? LED_COLOR_RED : LED_COLOR_OFF);
-                DieuKhienBuzzer(!is_muted);
+                DieuKhienBuzzer(true);
             }
         }
 
         /* 7. Bao hieu cap nhat LCD ngay khi co thay doi thuc su va dong bo Cloud */
-        bool ui_changed = sensor_updated || should_log || (effective_level != prev_level) ||
-                          (co_lua != prev_co_lua) || (co_khi != prev_co_khi) || (is_muted != prev_muted);
-        bool cloud_urgent = should_log || (effective_level != prev_level) ||
+        bool ui_changed = sensor_updated || new_incident || (effective_level != prev_level) ||
+                          (co_lua != prev_co_lua) || (co_khi != prev_co_khi);
+        bool cloud_urgent = new_incident || (effective_level != prev_level) ||
                             (co_lua != prev_co_lua) || (co_khi != prev_co_khi) ||
-                            (is_muted != prev_muted) ||
                             (fabsf(cur_ppm - prev_sync_ppm) >= RMAKER_PPM_REPORT_DELTA);
 
         if (ui_changed) {
@@ -502,28 +458,26 @@ static void vTaskXuLyTrungTam(void *pvParameters)
         }
 
         prev_level = effective_level;
-        prev_co_lua_tuc_thoi = co_lua_tuc_thoi;
         prev_co_lua = co_lua;
         prev_co_khi = co_khi;
-        prev_muted = is_muted;
     }
 }
 
 /* ========================================================================= *
- * TASK 5 (Priority 2): CAP NHAT MAN HINH TRON GC9A01
+ * TASK 5 (Priority 2): CAP NHAT MAN HINH 1.54" TFT ST7789 (240x240)
  * ========================================================================= */
 static void vTaskHienThiLCD(void *pvParameters)
 {
     (void)pvParameters;
 
-    ESP_ERROR_CHECK(display_gc9a01_init());
-    display_gc9a01_show_boot(PREHEAT_TIME_MS);
+    ESP_ERROR_CHECK(display_st7789_init());
+    display_st7789_show_boot(PREHEAT_TIME_MS);
 
     /* Dong bo diem hen khoi dong voi ADC MQ-9 va Cam bien lua */
     xEventGroupSync(xBootSyncGroup, BOOT_BIT_LCD, BOOT_BITS_ALL, portMAX_DELAY);
     xEventGroupSetBits(xAlarmEventGroup, BIT_BOOT_DONE);
 
-    display_gc9a01_render_monitor_frame();
+    display_st7789_render_monitor_frame();
 
     TrangThaiHeThong_t snapshot;
     for (;;) {
@@ -545,76 +499,13 @@ static void vTaskHienThiLCD(void *pvParameters)
             xSemaphoreGive(xStateMutex);
 
             if (snapshot.wifi_resetting) {
-                display_gc9a01_show_wifi_reset();
+                display_st7789_show_wifi_reset();
             } else if (snapshot.prov_active && snapshot.qr_display_active &&
                        (snapshot.muc_canh_bao == MUC_AN_TOAN)) {
                 /* Uu tien man hinh canh bao cuc bo neu dang cho QR ma phat hien chay/khi doc */
-                display_gc9a01_show_qr(snapshot.prov_name, snapshot.prov_pop);
+                display_st7789_show_qr(snapshot.prov_name, snapshot.prov_pop);
             } else {
-                display_gc9a01_update(&snapshot);
-            }
-        }
-    }
-}
-
-/* ========================================================================= *
- * TASK 6 (Priority 1): GHI LOG SU CO (COUNTING SEMAPHORE + RING BUFFER)
- * ========================================================================= */
-static void vTaskGhiLogSuCo(void *pvParameters)
-{
-    (void)pvParameters;
-
-    SuCoLogEntry_t latest;
-    SuCoLogEntry_t table_copy[LOG_RING_BUFFER_SIZE];
-    uint32_t table_count = 0;
-
-    for (;;) {
-        if (xSemaphoreTake(xLogEventSem, portMAX_DELAY) == pdTRUE) {
-            bool has_entry = false;
-
-            if (xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
-                if (s_pending_count > 0U) {
-                    latest = s_log_ring[s_pending_read_idx];
-                    s_pending_read_idx = (s_pending_read_idx + 1U) % LOG_RING_BUFFER_SIZE;
-                    s_pending_count--;
-                    has_entry = true;
-                }
-
-                table_count = s_log_total_stored;
-                uint32_t start = (s_log_total_stored < LOG_RING_BUFFER_SIZE) ? 0U : s_log_head;
-                for (uint32_t i = 0; i < table_count; i++) {
-                    table_copy[i] = s_log_ring[(start + i) % LOG_RING_BUFFER_SIZE];
-                }
-                xSemaphoreGive(xStateMutex);
-            }
-
-            if (has_entry) {
-                uint32_t sec = (uint32_t)(latest.timestamp_ticks / configTICK_RATE_HZ);
-                uint32_t cs = (uint32_t)((latest.timestamp_ticks % configTICK_RATE_HZ) * 100U / configTICK_RATE_HZ);
-
-                printf("\n[INCIDENT #%lu] Tick=%lu (%lu.%02lus) | Level=%s | Flame=%d | MQ9=%.1f ppm\n",
-                       (unsigned long)latest.incident_id,
-                       (unsigned long)latest.timestamp_ticks,
-                       (unsigned long)sec,
-                       (unsigned long)cs,
-                       level_to_str(latest.muc_canh_bao),
-                       latest.co_lua ? 1 : 0,
-                       latest.ppm);
-
-                printf("+----+----------+------------+-------+-----+----------+\n");
-                printf("| ID |   Tick   |   Level    | Flame | Gas |   MQ-9   |\n");
-                printf("+----+----------+------------+-------+-----+----------+\n");
-                for (uint32_t i = 0; i < table_count; i++) {
-                    const SuCoLogEntry_t *e = &table_copy[i];
-                    printf("| %2lu | %8lu | %-10s | %-5s | %-3s | %5.1fppm |\n",
-                           (unsigned long)e->incident_id,
-                           (unsigned long)e->timestamp_ticks,
-                           level_to_str(e->muc_canh_bao),
-                           e->co_lua ? "YES" : "NO",
-                           e->co_khi ? "YES" : "NO",
-                           e->ppm);
-                }
-                printf("+----+----------+------------+-------+-----+----------+\n");
+                display_st7789_update(&snapshot);
             }
         }
     }
@@ -625,24 +516,24 @@ static void vTaskGhiLogSuCo(void *pvParameters)
  * ========================================================================= */
 void app_main(void)
 {
-    ESP_LOGI(TAG, "Khoi dong He thong Phat hien Chay No (ESP-IDF + FreeRTOS)...");
+    ESP_LOGI(TAG, "Booting Fire & Gas Detection System (ESP-IDF + FreeRTOS + RainMaker)...");
 
-    /* 1. Tao Queue, Mutex, Semaphores, Event Groups */
+    /* 1. Tao Queue, Mutex, Semaphores (Binary + Counting), Event Groups */
     xSensorQueue = xQueueCreate(SENSOR_QUEUE_LEN, sizeof(ThongTinCamBien_t));
     xStateMutex = xSemaphoreCreateMutex();
-    xMuteBtnSem = xSemaphoreCreateBinary();
-    xLogEventSem = xSemaphoreCreateCounting(LOG_SEM_MAX_COUNT, 0);
+    xBtnSem = xSemaphoreCreateBinary();
+    xAlertSem = xSemaphoreCreateCounting(ALERT_SEM_MAX_COUNT, 0);
     xBootSyncGroup = xEventGroupCreate();
     xAlarmEventGroup = xEventGroupCreate();
 
     if (xSensorQueue == NULL || xStateMutex == NULL ||
-        xMuteBtnSem == NULL || xLogEventSem == NULL ||
+        xBtnSem == NULL || xAlertSem == NULL ||
         xBootSyncGroup == NULL || xAlarmEventGroup == NULL) {
-        ESP_LOGE(TAG, "Loi cap phat tai nguyen FreeRTOS co ban!");
+        ESP_LOGE(TAG, "Failed to allocate core FreeRTOS resources!");
         abort();
     }
 
-    /* 2. Tao Software Timers */
+    /* 2. Tao 5 Software Timers */
     xTimerGiuLua = xTimerCreate("TimerGiuLua",
                                 pdMS_TO_TICKS(ALARM_HOLD_TIME_MS),
                                 pdFALSE, NULL, prvTimerGiuLuaCallback);
@@ -652,19 +543,16 @@ void app_main(void)
     xTimerHieuUng = xTimerCreate("TimerHieuUng",
                                  pdMS_TO_TICKS(EFFECT_PERIOD_WARNING_MS),
                                  pdTRUE, NULL, prvTimerHieuUngCallback);
-    xTimerDebounceMute = xTimerCreate("TimerDebounceMute",
-                                      pdMS_TO_TICKS(MUTE_DEBOUNCE_MS),
-                                      pdFALSE, NULL, prvTimerDebounceMuteCallback);
-    xTimerMuteTimeout = xTimerCreate("TimerMuteTimeout",
-                                     pdMS_TO_TICKS(MUTE_TIMEOUT_MS),
-                                     pdFALSE, NULL, prvTimerMuteTimeoutCallback);
+    xTimerDebounceBtn = xTimerCreate("TimerDebounceBtn",
+                                     pdMS_TO_TICKS(BTN_DEBOUNCE_MS),
+                                     pdFALSE, NULL, prvTimerDebounceBtnCallback);
     xTimerQrTimeout = xTimerCreate("TimerQrTimeout",
                                    pdMS_TO_TICKS(QR_DISPLAY_TIMEOUT_MS),
                                    pdFALSE, NULL, prvTimerQrTimeoutCallback);
 
     if (xTimerGiuLua == NULL || xTimerGiuKhi == NULL || xTimerHieuUng == NULL ||
-        xTimerDebounceMute == NULL || xTimerMuteTimeout == NULL || xTimerQrTimeout == NULL) {
-        ESP_LOGE(TAG, "Loi tao Software Timers!");
+        xTimerDebounceBtn == NULL || xTimerQrTimeout == NULL) {
+        ESP_LOGE(TAG, "Failed to create Software Timers!");
         abort();
     }
 
@@ -678,7 +566,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(sensor_adc_init());
 
-    /* 4. Cau hinh GPIO cam bien lua va nut nhan Mute (tam tat ngat den khi boot xong) */
+    /* 4. Cau hinh GPIO cam bien lua va nut nhan GPIO9 (tam tat ngat den khi boot xong) */
     gpio_config_t flame_cfg = {
         .pin_bit_mask = (1ULL << PIN_FLAME_SENSOR),
         .mode = GPIO_MODE_INPUT,
@@ -688,46 +576,45 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(gpio_config(&flame_cfg));
 
-    gpio_config_t mute_cfg = {
-        .pin_bit_mask = (1ULL << PIN_MUTE_BTN),
+    gpio_config_t btn_cfg = {
+        .pin_bit_mask = (1ULL << PIN_USER_BTN),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&mute_cfg));
+    ESP_ERROR_CHECK(gpio_config(&btn_cfg));
 
     ESP_ERROR_CHECK(gpio_install_isr_service(0));
     ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_FLAME_SENSOR, flame_gpio_isr_handler, NULL));
-    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_MUTE_BTN, mute_gpio_isr_handler, NULL));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_USER_BTN, btn_gpio_isr_handler, NULL));
 
-    /* 5. Tao 6 FreeRTOS Tasks voi phan tang uu tien va stack toi thieu 3072-4096 bytes */
+    /* 5. Tao 5 FreeRTOS Tasks cuc bo (Task thu 6 la vTaskRainMaker) */
     bool tasks_ok = true;
     tasks_ok = tasks_ok && (xTaskCreate(vTaskXuLyLua,       "XuLy_Lua",      TASK_STACK_FLAME,  NULL, TASK_PRIO_FLAME,  &xTaskLuaHandle) == pdPASS);
     tasks_ok = tasks_ok && (xTaskCreate(vTaskXuLyTrungTam,  "XuLy_TrungTam", TASK_STACK_CENTER, NULL, TASK_PRIO_CENTER, NULL) == pdPASS);
     tasks_ok = tasks_ok && (xTaskCreate(vTaskDocCamBienKhi, "Doc_MQ9",       TASK_STACK_MQ9,    NULL, TASK_PRIO_MQ9,    NULL) == pdPASS);
-    tasks_ok = tasks_ok && (xTaskCreate(vTaskXuLyNutMute,   "XuLy_Mute",     TASK_STACK_MUTE,   NULL, TASK_PRIO_MUTE,   NULL) == pdPASS);
+    tasks_ok = tasks_ok && (xTaskCreate(vTaskXuLyNutNhan,   "XuLy_NutNhan",  TASK_STACK_BTN,    NULL, TASK_PRIO_BTN,    NULL) == pdPASS);
     tasks_ok = tasks_ok && (xTaskCreate(vTaskHienThiLCD,    "HienThi_LCD",   TASK_STACK_LCD,    NULL, TASK_PRIO_LCD,    NULL) == pdPASS);
-    tasks_ok = tasks_ok && (xTaskCreate(vTaskGhiLogSuCo,    "GhiLog_SuCo",   TASK_STACK_LOG,    NULL, TASK_PRIO_LOG,    NULL) == pdPASS);
 
     if (!tasks_ok || xTaskLuaHandle == NULL) {
-        ESP_LOGE(TAG, "Loi tao FreeRTOS Tasks!");
+        ESP_LOGE(TAG, "Failed to create local FreeRTOS tasks!");
         abort();
     }
 
-    ESP_LOGI(TAG, "Da khoi tao 6 Tasks cuc bo, 5 Software Timers, Mutex, 2 Semaphores, 2 Event Groups va Queue.");
+    ESP_LOGI(TAG, "Initialized 5 local tasks, 5 timers, Mutex, xBtnSem, xAlertSem, 2 Event Groups, Queue.");
 
-    /* 6. Khoi dong ESP RainMaker & BLE Provisioning o uu tien thap (Offline-First) */
+    /* 6. Khoi dong ESP RainMaker & BLE Provisioning o uu tien thap (Task 6: vTaskRainMaker) */
     const rainmaker_app_ctx_t rm_ctx = {
         .system_state = &s_system_state,
         .state_mutex = xStateMutex,
+        .alert_sem = xAlertSem,
         .alarm_event_group = xAlarmEventGroup,
-        .mute_timeout_timer = xTimerMuteTimeout,
         .qr_timeout_timer = xTimerQrTimeout,
     };
     esp_err_t rm_err = rainmaker_app_start(&rm_ctx);
     if (rm_err != ESP_OK) {
-        ESP_LOGE(TAG, "Khoi tao ESP RainMaker that bai (%s) - Van duy tri giam sat an toan cuc bo!",
+        ESP_LOGE(TAG, "ESP RainMaker init failed (%s) - local safety monitoring remains active!",
                  esp_err_to_name(rm_err));
     }
 }

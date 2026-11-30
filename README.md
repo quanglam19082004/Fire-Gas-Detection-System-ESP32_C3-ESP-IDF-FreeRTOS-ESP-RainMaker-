@@ -1,48 +1,53 @@
 # Fire & Gas Detection System (ESP32-C3 · ESP-IDF · FreeRTOS · ESP RainMaker)
 
-Firmware giám sát và cảnh báo cháy nổ thời gian thực chạy trên **ESP32-C3** (ESP-IDF v6.1 + FreeRTOS), thiết kế theo nguyên tắc **Offline-First** (an toàn cháy nổ cục bộ hoạt động độc lập, không bị chặn bởi Wi-Fi/BLE/Cloud) kết hợp **ESP RainMaker** qua BLE Provisioning và hiển thị mã QR + PoP trực tiếp trên màn hình tròn RGB **GC9A01 (240×240, SPI)**.
+Firmware giám sát và cảnh báo cháy nổ thời gian thực chạy trên **ESP32-C3** (ESP-IDF v6.1 + FreeRTOS), thiết kế theo nguyên tắc **Offline-First** (an toàn cháy nổ cục bộ hoạt động độc lập, không bị chặn bởi Wi-Fi/BLE/Cloud) kết hợp **ESP RainMaker** qua BLE Provisioning và hiển thị mã QR + PoP trực tiếp trên màn hình vuông **1.54" TFT ST7789 240×240 (SPI, bản 8 chân có `CS`)** sử dụng driver `esp_lcd_new_panel_st7789` tích hợp sẵn trong ESP-IDF.
 
 ---
 
 ## Tính năng chính
 
-- **Phân cấp cảnh báo 3 mức (giao diện tiếng Anh trên GC9A01 & Cloud):**
+- **Phân cấp cảnh báo 3 mức (giao diện tiếng Anh trên ST7789 & Cloud):**
   - `SAFE`: Không có lửa và khí dưới ngưỡng → LED WS2812 xanh lá cố định, còi tắt.
-  - `WARNING`: Khí MQ-9 vượt ngưỡng động (mặc định `>= 5.0 ppm`, tắt khi `<= 4.0 ppm`) → LED nháy vàng (`500 ms`), còi kêu bíp ngắt quãng.
+  - `WARNING`: Khí MQ-9 vượt ngưỡng động (mặc định `>= 5.0 ppm`, tắt khi `<= 4.0 ppm`) → LED nháy vàng (`500 ms`), còi kêu bíp ngắt quãng (`500 ms`).
   - `DANGER!`: Phát hiện lửa (bao gồm cả trường hợp đồng thời có lửa và khí độc) → LED nháy đỏ nhanh (`200 ms`), còi hú liên tục.
 - **Giữ trạng thái cảnh báo 3 giây (`ALARM_HOLD_TIME_MS`):** Tia lửa lóe nhanh hay nồng độ khí giảm đột ngột vẫn được giữ hiển thị (`FLAME: FIRE!` / `GAS`) và cảnh báo đủ 3 giây trước khi tự trở về `SAFE`.
-- **Giao diện tròn GC9A01 tối ưu:** Căn bố cục trong vùng an toàn hình tròn (`x: 35..205`, `y: 35..205`), cập nhật từng vùng thay đổi qua SPI DMA (`240×24` px) để chống nhấp nháy; hiển thị trạng thái kết nối mạng `NET: ON` / `NET: OFF`.
-- **ESP RainMaker & QR/PoP BLE Provisioning trên GC9A01:**
-  - Khi chưa cấp Wi-Fi, sau 3 giây pre-heat MQ-9, GC9A01 hiển thị mã **QR BLE Provisioning** (`SCAN RAINMAKER QR`, vùng trắng `132×132`), tên thiết bị `BLE: PROV_XXXXXX` và mã `PoP: XXXXXXXX`.
-  - **Tự ẩn QR sau 90 giây (`QR_DISPLAY_TIMEOUT_MS`):** Nếu quá 1 phút 30 giây chưa kết nối Wi-Fi, màn hình tự chuyển về giao diện giám sát cục bộ (`SAFE / FLAME / GAS / EVENTS / BUZZ / NET: OFF`).
-  - **Ưu tiên cảnh báo cháy Offline-First:** Bất kỳ lúc nào phát hiện `WARNING` hoặc `DANGER!` trong lúc đang hiển thị QR, GC9A01 lập tức chuyển sang giao diện cảnh báo cục bộ.
+- **Giao diện vuông 1.54" TFT ST7789 (240×240) tối ưu:**
+  - Header Banner kín chiều ngang (`240×55`, chữ `scale 3x`: `SAFE` / `WARNING` / `DANGER!`).
+  - Thân hiển thị `FLAME: SAFE/FIRE!`, `GAS: %.1f ppm` kèm thanh bar trực quan tỷ lệ `ppm / nguong_khi_bao`, `THR: %.1f ppm`, `EVENTS: %lu`.
+  - Footer bar dưới đáy hiển thị `NET: ON` / `NET: OFF` và gợi ý nút nhấn `1x:CLR 2x:WIFI`.
+  - Cập nhật từng vùng thay đổi qua SPI DMA (`240×24` px) chống nhấp nháy; hỗ trợ xoay 180° linh hoạt qua `LCD_MIRROR_X`, `LCD_MIRROR_Y`, `LCD_X_GAP`, `LCD_Y_GAP` trong `main/app_config.h`.
+- **ESP RainMaker & QR/PoP BLE Provisioning trên ST7789:**
+  - Khi chưa cấp Wi-Fi, sau 3 giây pre-heat MQ-9, ST7789 hiển thị mã **QR BLE Provisioning** (`SCAN RAINMAKER QR`, vùng trắng `176×176` Quiet Zone rộng rãi, scale tự động đến `4x`), `BLE: PROV_XXXXXX` và `PoP: XXXXXXXX`.
+  - **Tự ẩn QR sau 90 giây (`QR_DISPLAY_TIMEOUT_MS`):** Nếu quá 1 phút 30 giây chưa kết nối Wi-Fi, màn hình tự chuyển về giao diện giám sát cục bộ (`NET: OFF`).
+  - **Ưu tiên cảnh báo cháy Offline-First:** Nếu phát hiện `WARNING` hoặc `DANGER!` trong lúc đang hiển thị QR, ST7789 lập tức chuyển sang giao diện cảnh báo cục bộ.
   - **7 tham số trên thiết bị `"Fire & Gas Detector"` (Node `"Fire & Gas Alarm"`):**
     1. `Status` *(String, Read-only, Primary)*: `"SAFE"`, `"WARNING"`, `"DANGER!"`
     2. `Flame Detected` *(Bool, Read-only)*
     3. `Gas Level (ppm)` *(Float, Read-only)*
     4. `Incident Count` *(Int, Read-only)*
-    5. `Mute Buzzer` *(Bool, Read/Write, `esp.ui.toggle`)* — đồng bộ 2 chiều với nút Mute cục bộ (`15s`)
-    6. `Gas Threshold (ppm)` *(Float, Read/Write/Persist, `esp.ui.slider` `2.0..20.0`, step `0.5`)*
+    5. `Gas Threshold (ppm)` *(Float, Read/Write/Persist, `esp.ui.slider` `2.0..20.0`, step `0.5`)*
+    6. `Reset Events` *(Bool, Read/Write, `esp.ui.trigger`)* — đặt `EVENTS` / `Incident Count` về `0` đồng bộ 2 chiều với nút cứng
     7. `Disconnect WiFi` *(Bool, Read/Write, `esp.ui.trigger`)* — xóa Wi-Fi và khởi động lại vào chế độ Provisioning
-  - **Push Alert (`esp_rmaker_raise_alert`):** Cooldown `20 giây` ở cùng mức độ, gửi ngay lập tức khi leo thang `WARNING` → `DANGER!`.
-- **Nút nhấn `BOOT` (`GPIO9`) hai chức năng:**
-  - Nhấn ngắn (`< 3s`): Bật/tắt chế độ `MUTE (15s)` và đồng bộ lên App RainMaker.
-  - Nhấn giữ (`>= 5s`): Hiện màn hình `WIFI RESET / REBOOTING...`, phát bíp xác nhận và xóa thông tin Wi-Fi qua `esp_rmaker_wifi_reset(0, 2)`.
-- **Nhật ký sự cố UART:** Lưu tối đa 10 sự cố gần nhất trong RAM ring-buffer kèm timestamp (`xTaskGetTickCount()`).
+  - **Push Alert gộp chống spam qua Counting Semaphore (`xAlertSem`):**
+    - Nếu có `1` sự cố chờ (`pending_alerts == 1`): gửi cảnh báo chi tiết `"DANGER: Flame detected! Gas: %.1f ppm"` hoặc `"WARNING: High gas level (%.1f ppm)"` (cooldown `20s` ở cùng mức, bỏ qua cooldown khi leo thang `WARNING -> DANGER`).
+    - Nếu có nhiều sự cố tồn đọng (`pending_alerts > 1`): gộp thành 1 Push Alert `"ALERT (%lu events): Status=%s, Gas=%.1f ppm"`.
+- **Nút nhấn `BOOT` (`GPIO9`, `PIN_USER_BTN`) hai chức năng:**
+  - **Nhấn 1 lần:** Reset bộ đếm sự cố (`EVENTS` / `Incident Count`) về `0` (kêu 1 tiếng bíp ngắn ~80 ms nếu đang ở mức `SAFE`).
+  - **Nhấn đúp 2 lần liên tiếp (trong `600 ms`):** Hiện màn hình `WIFI RESET / REBOOTING...`, kêu 2 tiếng bíp ngắn xác nhận và gọi `esp_rmaker_wifi_reset(0, 2)` để xóa Wi-Fi và khởi động lại.
 
 ---
 
-## Kiến trúc 7 cơ chế FreeRTOS
+## Kiến trúc 6 Task & 7 cơ chế FreeRTOS
 
 | Cơ chế FreeRTOS | Thành phần sử dụng | Vai trò trong hệ thống |
 | :--- | :--- | :--- |
-| **Tasks** | 7 Tasks phân tầng ưu tiên (`1..5`, stack `3072..6144 B`) | Cục bộ: `vTaskXuLyLua` (P5), `vTaskXuLyTrungTam` (P4), `vTaskDocCamBienKhi` (P3), `vTaskXuLyNutMute` (P3), `vTaskHienThiLCD` (P2), `vTaskGhiLogSuCo` (P1). Cloud: `vTaskRainMaker` (P1, stack `6144 B`). |
+| **Tasks** | **6 Tasks** phân tầng ưu tiên (`1..5`, stack `3072..6144 B`) | Cục bộ: `vTaskXuLyLua` (P5), `vTaskXuLyTrungTam` (P4), `vTaskDocCamBienKhi` (P3), `vTaskXuLyNutNhan` (P3), `vTaskHienThiLCD` (P2). Cloud: `vTaskRainMaker` (P1, stack `6144 B`). |
 | **Task Notifications** | `flame_gpio_isr_handler` → `vTaskXuLyLua` | Ngắt `GPIO_INTR_ANYEDGE` gọi `vTaskNotifyGiveFromISR()` để phản hồi tia lửa tức thì. |
 | **Queue** | `xSensorQueue` (độ dài `8`) | Truyền `ThongTinCamBien_t` (`eCamBienMQ9`, `bNguyHiem`, `fGiaTri`) từ `vTaskDocCamBienKhi` sang `vTaskXuLyTrungTam`. |
-| **Mutex** | `xStateMutex` (`xSemaphoreCreateMutex`) | Bảo vệ `TrangThaiHeThong_t` (trạng thái cảm biến, ngưỡng động, trạng thái Provisioning/Cloud) và `s_log_ring`. |
-| **Event Groups** | `xBootSyncGroup`, `xAlarmEventGroup` | `xEventGroupSync()` đồng bộ khởi động phần cứng cục bộ (`LCD + MQ9 + Flame`); `xAlarmEventGroup` điều phối cảm biến, giữ 3s, Mute, UI, QR timeout, Reset Wi-Fi và đồng bộ Cloud. |
-| **Software Timers** | 6 Timers (`xTimerGiuLua`, `xTimerGiuKhi`, `xTimerHieuUng`, `xTimerDebounceMute`, `xTimerMuteTimeout`, `xTimerQrTimeout`) | Giữ Lửa/Khí `3000 ms`, nháy LED `500/200 ms`, chống dội nút `50 ms`, tự hết Mute `15000 ms`, tự ẩn màn hình QR `90000 ms`. |
-| **Semaphores (Binary & Counting)** | `xMuteBtnSem` (Binary), `xLogEventSem` (Counting, max `10`) | `xMuteBtnSem` đánh thức tác vụ xử lý nút nhấn `GPIO9`; `xLogEventSem` đếm sự kiện sự cố để `vTaskGhiLogSuCo` ghi log đầy đủ. |
+| **Mutex** | `xStateMutex` (`xSemaphoreCreateMutex`) | Bảo vệ struct dùng chung `TrangThaiHeThong_t` (cảm biến, ngưỡng động, `so_lan_su_co`, trạng thái Provisioning/Cloud). |
+| **Event Groups** | `xBootSyncGroup`, `xAlarmEventGroup` | `xEventGroupSync()` đồng bộ khởi động phần cứng cục bộ (`LCD + MQ9 + Flame`); `xAlarmEventGroup` điều phối cảm biến, giữ 3s, UI, QR timeout, Reset Wi-Fi và đồng bộ Cloud. |
+| **Software Timers** | **5 Timers** (`xTimerGiuLua`, `xTimerGiuKhi`, `xTimerHieuUng`, `xTimerDebounceBtn`, `xTimerQrTimeout`) | Giữ Lửa/Khí `3000 ms`, nháy LED `500/200 ms`, chống dội nút `50 ms`, tự ẩn màn hình QR `90000 ms`. |
+| **Semaphores (Binary & Counting)** | `xBtnSem` (Binary), `xAlertSem` (Counting, max `10`) | `xBtnSem` phát hiện nhấn đơn / nhấn đúp `GPIO9` qua `vTaskXuLyNutNhan`; `xAlertSem` tích lũy sự cố từ `vTaskXuLyTrungTam` để `vTaskRainMaker` rút và gửi Push Alert. |
 
 ---
 
@@ -56,13 +61,15 @@ Toàn bộ cấu hình chân nằm trong [`main/app_config.h`](main/app_config.h
 | **Cảm biến khí MQ-9** | `AO` | `GPIO0` (`ADC1_CH0`) | `ADC_ATTEN_DB_12`, ngưỡng mặc định `>= 5.0 ppm`, tắt `<= 4.0 ppm` |
 | **Còi Buzzer** | `+` / `IN` | `GPIO3` (`PIN_BUZZER`) | Active-High (`1` = kêu) |
 | **Dải LED WS2812 (8 bóng)** | `DIN` | `GPIO5` (`PIN_LED_STRIP`) | RMT `10 MHz`, `SO_BONG_LED = 8` |
-| **Nút BOOT / Mute / Wi-Fi Reset** | `BTN` | `GPIO9` (`PIN_MUTE_BTN`) | Nút `BOOT` trên mạch, kéo lên nội (`<3s` Mute, `>=5s` Reset Wi-Fi) |
-| **Màn hình GC9A01 (SPI2)** | `SCLK` / `SCL` | `GPIO4` (`PIN_LCD_SCLK`) | Xung SPI `20 MHz` |
-| | `MOSI` / `SDA` | `GPIO6` (`PIN_LCD_MOSI`) | Dữ liệu SPI |
-| | `CS` | `GPIO7` (`PIN_LCD_CS`) | Chip Select |
-| | `DC` | `GPIO8` (`PIN_LCD_DC`) | Data / Command |
+| **Nút BOOT (Reset Events / Wi-Fi)** | `BTN` | `GPIO9` (`PIN_USER_BTN`) | Kéo lên nội, nhấn 1 lần Reset Events, nhấn 2 lần Reset Wi-Fi |
+| **1.54" TFT ST7789 (8 chân, SPI2)** | `GND` | `GND` | Mass chung |
+| | `VCC` | `3.3V` | Nguồn 3.3V |
+| | `SCL` | `GPIO4` (`PIN_LCD_SCLK`) | Xung SPI `20 MHz` |
+| | `SDA` | `GPIO6` (`PIN_LCD_MOSI`) | Dữ liệu SPI (`spi_mode = 0`) |
 | | `RST` | `GPIO10` (`PIN_LCD_RST`) | Hardware Reset |
-| | `BLK` | `3.3V` (`PIN_LCD_BL = -1`) | Cấp nguồn nền `3.3V` ngoài |
+| | `DC` | `GPIO8` (`PIN_LCD_DC`) | Data / Command |
+| | `CS` | `GPIO7` (`PIN_LCD_CS`) | Chip Select |
+| | `BL` | `3.3V` (`PIN_LCD_BL = -1`) | Đèn nền nối trực tiếp `3.3V` |
 
 ---
 
@@ -77,14 +84,14 @@ Toàn bộ cấu hình chân nằm trong [`main/app_config.h`](main/app_config.h
 ├── README.md
 └── main/
     ├── CMakeLists.txt
-    ├── idf_component.yml     # led_strip, esp_lcd_gc9a01, esp_rainmaker, network_provisioning, qrcode
-    ├── app_config.h          # Pinout, ngưỡng hysteresis, chu kỳ timer, stack, priority & RainMaker config
+    ├── idf_component.yml     # led_strip, esp_rainmaker, network_provisioning, qrcode
+    ├── app_config.h          # Pinout, xoay chieu ST7789, nguong hysteresis, timer, stack & priority
     ├── app_types.h           # Kiểu dữ liệu dùng chung và định nghĩa Event Bits
     ├── sensor_adc.h/.c       # Đọc ADC1 & tính nồng độ ppm cho MQ-9
     ├── led_buzzer.h/.c       # Điều khiển dải LED WS2812 (RMT) và còi Buzzer
-    ├── display_gc9a01.h/.c   # Driver SPI + giao diện RGB565 (Monitor, Boot, QR + PoP, Wi-Fi Reset)
-    ├── rainmaker_app.h/.c    # ESP RainMaker Node/Device, 7 tham số, BLE Provisioning & Push Alert
-    └── main.c                # Khởi tạo tài nguyên FreeRTOS, ISR, 6 Timers và các Tasks cục bộ
+    ├── display_st7789.h/.c   # Driver SPI + giao diện 240x240 vuông cho 1.54" TFT ST7789
+    ├── rainmaker_app.h/.c    # ESP RainMaker Node/Device, 7 tham số, BLE Provisioning & xAlertSem Push Alert
+    └── main.c                # Khởi tạo tài nguyên FreeRTOS, ISR, 5 Timers và 5 Tasks cục bộ
 ```
 
 ---

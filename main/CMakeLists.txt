@@ -2,7 +2,7 @@ idf_component_register(
     SRCS
         "main.c"
         "sensor_adc.c"
-        "display_gc9a01.c"
+        "display_st7789.c"
         "led_buzzer.c"
         "rainmaker_app.c"
     INCLUDE_DIRS "."

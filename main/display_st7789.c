@@ -1,4 +1,4 @@
-#include "display_gc9a01.h"
+#include "display_st7789.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,13 +10,13 @@
 #include "esp_log.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
-#include "esp_lcd_gc9a01.h"
+#include "esp_lcd_panel_vendor.h"
 #include "qrcode.h"
 #include "app_config.h"
 
-static const char *TAG = "DISPLAY_GC9A01";
+static const char *TAG = "DISPLAY_ST7789";
 
-/* Bo dem DMA 240 x 24 pixels RGB565 (~11.5 KB RAM), dam bao <= max_transfer_sz */
+/* DMA strip buffer: 240 x 24 px RGB565 (~11.5 KB RAM), <= LCD_MAX_TRANSFER_SZ */
 #define LCD_DRAW_STRIP_H        24
 #define LCD_DRAW_BUF_PIXELS     (LCD_H_RES * LCD_DRAW_STRIP_H)
 #define LCD_DRAW_BUF_BYTES      (LCD_DRAW_BUF_PIXELS * sizeof(uint16_t))
@@ -25,23 +25,23 @@ static const char *TAG = "DISPLAY_GC9A01";
 _Static_assert(LCD_DRAW_BUF_BYTES <= LCD_MAX_TRANSFER_SZ,
                "LCD DMA buffer size must not exceed SPI max_transfer_sz");
 
-/* Quy doi RGB565 -> Big-Endian cho giao tiep SPI cua GC9A01 */
+/* Convert RGB565 to Big-Endian byte order for SPI LCD transmission */
 #define RGB565_BE(c)            ((uint16_t)(((uint16_t)(c) >> 8) | ((uint16_t)(c) << 8)))
 
-/* Bang mau RGB565 */
-#define COLOR_BG_DARK           0x0863U  /* Xanh than dam (#080D18) */
-#define COLOR_PANEL_DARK        0x18E4U  /* Nen the toi (#181C20) */
-#define COLOR_DIVIDER           0x39E7U  /* Duong ke xam dam */
+/* RGB565 palette */
+#define COLOR_BG_DARK           0x0863U  /* Deep slate (#080D18) */
+#define COLOR_PANEL_DARK        0x18E4U  /* Card/footer background (#181C20) */
+#define COLOR_DIVIDER           0x39E7U  /* Divider gray */
 #define COLOR_WHITE             0xFFFFU
 #define COLOR_BLACK             0x0000U
 #define COLOR_MUTED_TEXT        0xB596U
 #define COLOR_CYAN              0x06BFU
 #define COLOR_BLUE_RING         0x053DU
-#define COLOR_SAFE_GREEN        0x0648U  /* Xanh la dam cho nen/vien */
-#define COLOR_SAFE_TEXT         0x07E0U  /* Xanh la sang cho chu */
-#define COLOR_WARN_AMBER        0xFCE0U  /* Vang/Cam noi bat */
-#define COLOR_DANGER_RED        0xF800U  /* Do ruc */
-#define COLOR_DANGER_BANNER     0xD800U  /* Do dam cho banner */
+#define COLOR_SAFE_GREEN        0x0648U  /* Banner/border green */
+#define COLOR_SAFE_TEXT         0x07E0U  /* Bright green text */
+#define COLOR_WARN_AMBER        0xFCE0U  /* Warning amber/orange */
+#define COLOR_DANGER_RED        0xF800U  /* Bright red */
+#define COLOR_DANGER_BANNER     0xD800U  /* Deep red banner */
 
 static esp_lcd_panel_io_handle_t s_io_handle = NULL;
 static esp_lcd_panel_handle_t s_panel_handle = NULL;
@@ -63,7 +63,7 @@ static char s_last_qr_name[20] = {0};
 static char s_last_qr_pop[16] = {0};
 
 /* ========================================================================= *
- * FONT BITMAP 5x7 TU CHUA (ASCII 0x20..0x7F, byte 0x7F = ky tu do 'o')
+ * SELF-CONTAINED 5x7 ASCII BITMAP FONT (0x20..0x7F)
  * ========================================================================= */
 static const uint8_t s_font5x7[96][5] = {
     {0x00, 0x00, 0x00, 0x00, 0x00}, /* 0x20 ' ' */
@@ -161,7 +161,7 @@ static const uint8_t s_font5x7[96][5] = {
     {0x00, 0x00, 0x7F, 0x00, 0x00}, /* 0x7C '|' */
     {0x00, 0x41, 0x36, 0x08, 0x00}, /* 0x7D '}' */
     {0x10, 0x08, 0x08, 0x10, 0x08}, /* 0x7E '~' */
-    {0x00, 0x06, 0x09, 0x06, 0x00}, /* 0x7F ky hieu do (degree) */
+    {0x00, 0x06, 0x09, 0x06, 0x00}, /* 0x7F degree */
 };
 
 static IRAM_ATTR bool lcd_color_trans_done_cb(esp_lcd_panel_io_handle_t panel_io,
@@ -238,46 +238,20 @@ static void lcd_fill_rect(int x, int y, int w, int h, uint16_t color565)
     }
 }
 
-/* Ve toan man hinh gom nen toi va vong tron vien theo mau chi dinh */
-static void lcd_draw_ring_background(uint16_t ring_color, uint16_t bg_color)
+static void lcd_draw_rect_border(int x, int y, int w, int h, int thickness, uint16_t color565)
 {
-    if (s_draw_buf == NULL) {
+    if (w <= 0 || h <= 0 || thickness <= 0) {
         return;
     }
+    if (thickness * 2 > w) { thickness = w / 2; }
+    if (thickness * 2 > h) { thickness = h / 2; }
 
-    const uint16_t be_ring = RGB565_BE(ring_color);
-    const uint16_t be_bg = RGB565_BE(bg_color);
-    const int cx = LCD_H_RES / 2;
-    const int cy = LCD_V_RES / 2;
-    const int r_in_sq = 111 * 111;
-    const int r_out_sq = 118 * 118;
-
-    for (int y0 = 0; y0 < LCD_V_RES; y0 += LCD_DRAW_STRIP_H) {
-        int strip_h = LCD_DRAW_STRIP_H;
-        if (y0 + strip_h > LCD_V_RES) {
-            strip_h = LCD_V_RES - y0;
-        }
-
-        lcd_wait_dma();
-        for (int row = 0; row < strip_h; row++) {
-            int dy = (y0 + row) - cy;
-            int dy_sq = dy * dy;
-            uint16_t *dst = &s_draw_buf[row * LCD_H_RES];
-            for (int x = 0; x < LCD_H_RES; x++) {
-                int dx = x - cx;
-                int d_sq = dx * dx + dy_sq;
-                if (d_sq >= r_in_sq && d_sq <= r_out_sq) {
-                    dst[x] = be_ring;
-                } else {
-                    dst[x] = be_bg;
-                }
-            }
-        }
-        lcd_flush_rect(0, y0, LCD_H_RES, y0 + strip_h);
-    }
+    lcd_fill_rect(x, y, w, thickness, color565);
+    lcd_fill_rect(x, y + h - thickness, w, thickness, color565);
+    lcd_fill_rect(x, y + thickness, thickness, h - 2 * thickness, color565);
+    lcd_fill_rect(x + w - thickness, y + thickness, thickness, h - 2 * thickness, color565);
 }
 
-/* Ve mot hop chu nhat chua chu trong 1 giao dich SPI (chong nhap nhay hoan toan) */
 static void lcd_draw_text_box(int x, int y, int box_w, int box_h,
                               const char *text, int scale,
                               uint16_t fg565, uint16_t bg565, bool align_center)
@@ -343,19 +317,72 @@ static void lcd_draw_text_box(int x, int y, int box_w, int box_h,
     lcd_flush_rect(x, y, x + box_w, y + box_h);
 }
 
-static void lcd_draw_static_labels(void)
+static void lcd_draw_gas_bar(int x, int y, int w, int h, float ppm, float threshold, bool gas_alarm)
 {
-    /* Duong phan cach trong vung an toan hinh tron (x: 35..205, y: 35..205) */
-    lcd_fill_rect(40, 76, 160, 2, COLOR_DIVIDER);
-    lcd_fill_rect(46, 146, 148, 2, COLOR_DIVIDER);
+    if (s_draw_buf == NULL || w <= 4 || h <= 4 || (w * h) > (int)LCD_DRAW_BUF_PIXELS) {
+        return;
+    }
+    if (x < 0 || y < 0 || x + w > LCD_H_RES || y + h > LCD_V_RES) {
+        return;
+    }
 
-    /* Nhan tinh (scale 2 -> 10x14 px/ky tu) */
-    lcd_draw_text_box(36, 86,  74, 22, "FLAME:",  2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
-    lcd_draw_text_box(36, 116, 50, 22, "GAS:",    2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
-    lcd_draw_text_box(42, 155, 86, 20, "EVENTS:", 2, COLOR_MUTED_TEXT, COLOR_BG_DARK, false);
+    float safe_thr = (threshold > 0.1f) ? threshold : 5.0f;
+    float ratio = ppm / safe_thr;
+    if (ratio < 0.0f) { ratio = 0.0f; }
+    if (ratio > 1.0f) { ratio = 1.0f; }
+
+    int inner_w = w - 2;
+    int fill_w = (int)lroundf(ratio * (float)inner_w);
+    if (ppm > 0.05f && fill_w < 2) {
+        fill_w = 2;
+    }
+    if (fill_w > inner_w) {
+        fill_w = inner_w;
+    }
+
+    uint16_t fill_col565 = COLOR_SAFE_TEXT;
+    if (gas_alarm || ratio >= 1.0f) {
+        fill_col565 = COLOR_DANGER_RED;
+    } else if (ratio >= 0.7f) {
+        fill_col565 = COLOR_WARN_AMBER;
+    }
+
+    const uint16_t be_border = RGB565_BE(COLOR_DIVIDER);
+    const uint16_t be_track = RGB565_BE(COLOR_PANEL_DARK);
+    const uint16_t be_fill = RGB565_BE(fill_col565);
+
+    lcd_wait_dma();
+    for (int row = 0; row < h; row++) {
+        uint16_t *dst = &s_draw_buf[row * w];
+        bool is_border_y = (row == 0 || row == h - 1);
+        for (int col = 0; col < w; col++) {
+            if (is_border_y || col == 0 || col == w - 1) {
+                dst[col] = be_border;
+            } else {
+                dst[col] = ((col - 1) < fill_w) ? be_fill : be_track;
+            }
+        }
+    }
+    lcd_flush_rect(x, y, x + w, y + h);
 }
 
-esp_err_t display_gc9a01_init(void)
+static void lcd_draw_monitor_static(void)
+{
+    /* Body & footer base fills */
+    lcd_fill_rect(0, 55, LCD_H_RES, 2, COLOR_DIVIDER);
+    lcd_fill_rect(0, 57, LCD_H_RES, 149, COLOR_BG_DARK);
+    lcd_fill_rect(12, 98, 216, 1, COLOR_DIVIDER);
+    lcd_fill_rect(12, 155, 216, 1, COLOR_DIVIDER);
+    lcd_fill_rect(0, 206, LCD_H_RES, 2, COLOR_DIVIDER);
+    lcd_fill_rect(0, 208, LCD_H_RES, 32, COLOR_PANEL_DARK);
+
+    /* Static labels inside body & footer */
+    lcd_draw_text_box(12, 68,  74, 22, "FLAME:",       2, COLOR_MUTED_TEXT, COLOR_BG_DARK,    false);
+    lcd_draw_text_box(12, 106, 52, 22, "GAS:",         2, COLOR_MUTED_TEXT, COLOR_BG_DARK,    false);
+    lcd_draw_text_box(142, 218, 90, 14, "1x:CLR 2x:WIFI", 1, COLOR_MUTED_TEXT, COLOR_PANEL_DARK, true);
+}
+
+esp_err_t display_st7789_init(void)
 {
     s_dma_done_sem = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_dma_done_sem != NULL, ESP_ERR_NO_MEM, TAG, "create dma semaphore failed");
@@ -369,70 +396,92 @@ esp_err_t display_gc9a01_init(void)
     gpio_set_level(PIN_LCD_BL, 1);
 #endif
 
-    /* 1. Khoi tao SPI2 bus TRUOC khi cap phat DMA buffer bang spi_bus_dma_memory_alloc() */
-    const spi_bus_config_t bus_cfg = GC9A01_PANEL_BUS_SPI_CONFIG(
-        PIN_LCD_SCLK,
-        PIN_LCD_MOSI,
-        LCD_MAX_TRANSFER_SZ
-    );
+    /* 1. Initialize SPI2 bus BEFORE allocating DMA memory */
+    const spi_bus_config_t bus_cfg = {
+        .sclk_io_num = PIN_LCD_SCLK,
+        .mosi_io_num = PIN_LCD_MOSI,
+        .miso_io_num = -1,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = LCD_MAX_TRANSFER_SZ,
+    };
     ESP_RETURN_ON_ERROR(spi_bus_initialize(LCD_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO),
                         TAG, "spi_bus_initialize failed");
 
-    /* 2. Cap phat DMA buffer (kich thuoc <= LCD_MAX_TRANSFER_SZ) sau khi SPI bus da khoi tao */
+    /* 2. Allocate DMA strip buffer (size <= LCD_MAX_TRANSFER_SZ) */
     s_draw_buf = spi_bus_dma_memory_alloc(LCD_SPI_HOST, LCD_DRAW_BUF_BYTES, 0);
     ESP_RETURN_ON_FALSE(s_draw_buf != NULL, ESP_ERR_NO_MEM, TAG, "alloc LCD DMA buffer failed");
 
-    /* 3. Khoi tao Panel IO SPI */
-    esp_lcd_panel_io_spi_config_t io_cfg = GC9A01_PANEL_IO_SPI_CONFIG(
-        PIN_LCD_CS,
-        PIN_LCD_DC,
-        lcd_color_trans_done_cb,
-        NULL
-    );
-    io_cfg.pclk_hz = LCD_PIXEL_CLOCK_HZ;
-
+    /* 3. Initialize Panel IO SPI (spi_mode = 0 for 8-pin module with CS) */
+    const esp_lcd_panel_io_spi_config_t io_cfg = {
+        .dc_gpio_num = PIN_LCD_DC,
+        .cs_gpio_num = PIN_LCD_CS,
+        .pclk_hz = LCD_PIXEL_CLOCK_HZ,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+        .spi_mode = 0,
+        .trans_queue_depth = 10,
+        .on_color_trans_done = lcd_color_trans_done_cb,
+        .user_ctx = NULL,
+    };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_SPI_HOST, &io_cfg, &s_io_handle),
                         TAG, "esp_lcd_new_panel_io_spi failed");
 
-    /* 4. Khoi tao GC9A01 panel driver va chuoi reset/init/invert/display-on */
+    /* 4. Create ST7789 panel driver and execute full init sequence */
     const esp_lcd_panel_dev_config_t panel_cfg = {
         .reset_gpio_num = PIN_LCD_RST,
         .rgb_ele_order = LCD_RGB_ORDER,
         .bits_per_pixel = 16,
     };
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_gc9a01(s_io_handle, &panel_cfg, &s_panel_handle),
-                        TAG, "esp_lcd_new_panel_gc9a01 failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st7789(s_io_handle, &panel_cfg, &s_panel_handle),
+                        TAG, "esp_lcd_new_panel_st7789 failed");
 
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel_handle), TAG, "panel reset failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel_handle), TAG, "panel init failed");
-    ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel_handle, false, true));
     ESP_RETURN_ON_ERROR(esp_lcd_panel_invert_color(s_panel_handle, (LCD_INVERT_COLORS != 0)),
                         TAG, "panel invert_color failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel_handle, (LCD_MIRROR_X != 0), (LCD_MIRROR_Y != 0)),
+                        TAG, "panel mirror failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_set_gap(s_panel_handle, LCD_X_GAP, LCD_Y_GAP),
+                        TAG, "panel set_gap failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel_handle, true), TAG, "panel disp on failed");
 
-    ESP_LOGI(TAG, "GC9A01 240x240 khoi tao thanh cong (SCLK=%d MOSI=%d CS=%d DC=%d RST=%d)",
-             PIN_LCD_SCLK, PIN_LCD_MOSI, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
+    ESP_LOGI(TAG, "ST7789 240x240 initialized (SCLK=%d MOSI=%d CS=%d DC=%d RST=%d gap=(%d,%d))",
+             PIN_LCD_SCLK, PIN_LCD_MOSI, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST, LCD_X_GAP, LCD_Y_GAP);
     return ESP_OK;
 }
 
-void display_gc9a01_show_boot(uint32_t preheat_ms)
+void display_st7789_show_boot(uint32_t preheat_ms)
 {
-    char sub[24];
+    if (s_panel_handle == NULL) {
+        return;
+    }
+
+    char sub[32];
     unsigned int sec = (unsigned int)((preheat_ms + 999U) / 1000U);
-    snprintf(sub, sizeof(sub), "PRE-HEAT %us...", sec);
+    snprintf(sub, sizeof(sub), "MQ-9 PRE-HEAT %us...", sec);
 
     s_screen_mode = LCD_MODE_BOOT;
     s_has_rendered_monitor = false;
 
-    lcd_draw_ring_background(COLOR_BLUE_RING, COLOR_BG_DARK);
-    lcd_draw_text_box(48, 52, 144, 24, "FIRE ALARM", 2, COLOR_CYAN,       COLOR_BG_DARK, true);
-    lcd_fill_rect(50, 82, 140, 2, COLOR_DIVIDER);
-    lcd_draw_text_box(48, 96, 144, 22, "BOOTING...", 2, COLOR_WHITE,      COLOR_BG_DARK, true);
-    lcd_draw_text_box(35, 128, 170, 22, sub,         2, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
-    lcd_draw_text_box(48, 162, 144, 20, "RTOS SYNC", 2, COLOR_MUTED_TEXT, COLOR_BG_DARK, true);
+    lcd_fill_rect(0, 0, LCD_H_RES, LCD_V_RES, COLOR_BG_DARK);
+    lcd_draw_rect_border(2, 2, 236, 236, 4, COLOR_BLUE_RING);
+
+    lcd_draw_text_box(16, 36, 208, 24, "FIRE & GAS ALARM",  2, COLOR_CYAN,       COLOR_BG_DARK, true);
+    lcd_fill_rect(20, 72, 200, 2, COLOR_DIVIDER);
+    lcd_draw_text_box(12, 90, 216, 24, "SYSTEM BOOTING...", 2, COLOR_WHITE,      COLOR_BG_DARK, true);
+
+    /* Highlighted pre-heat status box with progress bar */
+    lcd_fill_rect(16, 128, 208, 52, COLOR_PANEL_DARK);
+    lcd_draw_rect_border(16, 128, 208, 52, 1, COLOR_WARN_AMBER);
+    lcd_draw_text_box(22, 136, 196, 16, sub, 1, COLOR_WARN_AMBER, COLOR_PANEL_DARK, true);
+    lcd_fill_rect(28, 160, 184, 10, COLOR_BG_DARK);
+    lcd_fill_rect(30, 162, 76,  6,  COLOR_WARN_AMBER);
+
+    lcd_draw_text_box(24, 198, 192, 16, "ST7789 + FREERTOS", 1, COLOR_MUTED_TEXT, COLOR_BG_DARK, true);
 }
 
-void display_gc9a01_render_monitor_frame(void)
+void display_st7789_render_monitor_frame(void)
 {
     s_has_rendered_monitor = false;
     memset(&s_last_state, 0, sizeof(s_last_state));
@@ -444,18 +493,18 @@ static void lcd_qr_render_cb(esp_qrcode_handle_t qrcode)
         return;
     }
 
-    const int box_x = 54;
-    const int box_y = 32;
-    const int box_sz = 132;
+    const int box_x = 32;
+    const int box_y = 24;
+    const int box_sz = 176;
     const int qr_size = esp_qrcode_get_size(qrcode);
     if (qr_size <= 0) {
         lcd_fill_rect(box_x, box_y, box_sz, box_sz, COLOR_WHITE);
         return;
     }
 
-    int scale = (qr_size <= 37) ? 3 : 2;
-    while (scale > 1 && (qr_size * scale > (box_sz - 12))) {
-        scale--;
+    int scale = 156 / qr_size;
+    if (scale < 1) {
+        scale = 1;
     }
 
     const int qr_px = qr_size * scale;
@@ -499,7 +548,7 @@ static void lcd_qr_render_cb(esp_qrcode_handle_t qrcode)
     }
 }
 
-void display_gc9a01_show_qr(const char *service_name, const char *pop)
+void display_st7789_show_qr(const char *service_name, const char *pop)
 {
     if (s_panel_handle == NULL || service_name == NULL || pop == NULL) {
         return;
@@ -516,8 +565,8 @@ void display_gc9a01_show_qr(const char *service_name, const char *pop)
     snprintf(s_last_qr_name, sizeof(s_last_qr_name), "%s", service_name);
     snprintf(s_last_qr_pop, sizeof(s_last_qr_pop), "%s", pop);
 
-    lcd_draw_ring_background(COLOR_BLUE_RING, COLOR_BG_DARK);
-    lcd_draw_text_box(64, 20, 112, 10, "SCAN RAINMAKER QR", 1, COLOR_CYAN, COLOR_BG_DARK, true);
+    lcd_fill_rect(0, 0, LCD_H_RES, LCD_V_RES, COLOR_BG_DARK);
+    lcd_draw_text_box(12, 4, 216, 16, "SCAN RAINMAKER QR", 2, COLOR_CYAN, COLOR_BG_DARK, true);
 
     char payload[128];
     snprintf(payload, sizeof(payload),
@@ -530,8 +579,8 @@ void display_gc9a01_show_qr(const char *service_name, const char *pop)
     qr_cfg.qrcode_ecc_level = ESP_QRCODE_ECC_LOW;
 
     if (esp_qrcode_generate(&qr_cfg, payload) != ESP_OK) {
-        lcd_fill_rect(54, 32, 132, 132, COLOR_WHITE);
-        lcd_draw_text_box(64, 86, 112, 22, "QR ERROR", 2, COLOR_DANGER_RED, COLOR_WHITE, true);
+        lcd_fill_rect(32, 24, 176, 176, COLOR_WHITE);
+        lcd_draw_text_box(40, 96, 160, 24, "QR ERROR", 2, COLOR_DANGER_RED, COLOR_WHITE, true);
     }
 
     char ble_line[32];
@@ -539,12 +588,11 @@ void display_gc9a01_show_qr(const char *service_name, const char *pop)
     snprintf(ble_line, sizeof(ble_line), "BLE: %s", service_name);
     snprintf(pop_line, sizeof(pop_line), "PoP: %s", pop);
 
-    lcd_draw_text_box(48, 170, 144, 14, ble_line,        1, COLOR_CYAN,       COLOR_BG_DARK, true);
-    lcd_draw_text_box(48, 185, 144, 14, pop_line,        1, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
-    lcd_draw_text_box(64, 200, 112, 11, "ESP RAINMAKER", 1, COLOR_MUTED_TEXT, COLOR_BG_DARK, true);
+    lcd_draw_text_box(10, 204, 220, 15, ble_line, 2, COLOR_CYAN,       COLOR_BG_DARK, true);
+    lcd_draw_text_box(10, 221, 220, 15, pop_line, 2, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
 }
 
-void display_gc9a01_show_wifi_reset(void)
+void display_st7789_show_wifi_reset(void)
 {
     if (s_panel_handle == NULL || s_screen_mode == LCD_MODE_WIFI_RESET) {
         return;
@@ -553,13 +601,14 @@ void display_gc9a01_show_wifi_reset(void)
     s_screen_mode = LCD_MODE_WIFI_RESET;
     s_has_rendered_monitor = false;
 
-    lcd_draw_ring_background(COLOR_WARN_AMBER, COLOR_BG_DARK);
-    lcd_draw_text_box(40, 76,  160, 26, "WIFI RESET",   2, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
-    lcd_fill_rect(50, 110, 140, 2, COLOR_DIVIDER);
-    lcd_draw_text_box(36, 122, 168, 22, "REBOOTING...", 2, COLOR_WHITE,      COLOR_BG_DARK, true);
+    lcd_fill_rect(0, 0, LCD_H_RES, LCD_V_RES, COLOR_BG_DARK);
+    lcd_draw_rect_border(2, 2, 236, 236, 5, COLOR_WARN_AMBER);
+    lcd_draw_text_box(20, 72,  200, 28, "WIFI RESET",   3, COLOR_WARN_AMBER, COLOR_BG_DARK, true);
+    lcd_fill_rect(30, 114, 180, 2, COLOR_DANGER_RED);
+    lcd_draw_text_box(20, 132, 200, 24, "REBOOTING...", 2, COLOR_WHITE,      COLOR_BG_DARK, true);
 }
 
-void display_gc9a01_update(const TrangThaiHeThong_t *state)
+void display_st7789_update(const TrangThaiHeThong_t *state)
 {
     if (state == NULL || s_panel_handle == NULL) {
         return;
@@ -567,69 +616,80 @@ void display_gc9a01_update(const TrangThaiHeThong_t *state)
 
     bool force_all = (!s_has_rendered_monitor) || (s_screen_mode != LCD_MODE_MONITOR);
     s_screen_mode = LCD_MODE_MONITOR;
-    bool level_changed = force_all || (state->muc_canh_bao != s_last_state.muc_canh_bao);
 
+    if (force_all) {
+        lcd_draw_monitor_static();
+    }
+
+    bool level_changed = force_all || (state->muc_canh_bao != s_last_state.muc_canh_bao);
     if (level_changed) {
-        uint16_t ring_col = COLOR_SAFE_GREEN;
         uint16_t banner_bg = COLOR_SAFE_GREEN;
         uint16_t banner_fg = COLOR_WHITE;
         const char *banner_txt = "SAFE";
 
         if (state->muc_canh_bao == MUC_CANH_BAO) {
-            ring_col = COLOR_WARN_AMBER;
             banner_bg = COLOR_WARN_AMBER;
             banner_fg = COLOR_BLACK;
             banner_txt = "WARNING";
         } else if (state->muc_canh_bao == MUC_NGUY_HIEM) {
-            ring_col = COLOR_DANGER_RED;
             banner_bg = COLOR_DANGER_BANNER;
             banner_fg = COLOR_WHITE;
             banner_txt = "DANGER!";
         }
 
-        lcd_draw_ring_background(ring_col, COLOR_BG_DARK);
-        lcd_draw_static_labels();
-        lcd_draw_text_box(52, 38, 136, 30, banner_txt, 2, banner_fg, banner_bg, true);
-        force_all = true;
+        lcd_fill_rect(0, 0, LCD_H_RES, 55, banner_bg);
+        lcd_draw_text_box(20, 14, 200, 27, banner_txt, 3, banner_fg, banner_bg, true);
     }
 
     if (force_all || (state->co_lua != s_last_state.co_lua)) {
-        const char *flame_txt = state->co_lua ? "FIRE!" : "SAFE";
-        uint16_t flame_col = state->co_lua ? COLOR_DANGER_RED : COLOR_SAFE_TEXT;
-        lcd_draw_text_box(114, 86, 90, 22, flame_txt, 2, flame_col, COLOR_BG_DARK, false);
+        if (state->co_lua) {
+            lcd_draw_text_box(110, 66, 118, 26, "FIRE!", 2, COLOR_WHITE, COLOR_DANGER_RED, true);
+        } else {
+            lcd_draw_text_box(110, 66, 118, 26, "SAFE",  2, COLOR_SAFE_TEXT, COLOR_PANEL_DARK, true);
+        }
     }
 
-    if (force_all || (state->co_khi != s_last_state.co_khi) ||
-        (fabsf(state->ppm - s_last_state.ppm) >= 0.05f)) {
+    bool thr_changed = force_all || (fabsf(state->nguong_khi_bao - s_last_state.nguong_khi_bao) >= 0.05f);
+    bool gas_changed = thr_changed || (state->co_khi != s_last_state.co_khi) ||
+                       (fabsf(state->ppm - s_last_state.ppm) >= 0.05f);
+
+    if (gas_changed) {
         char gas_buf[20];
         if (state->ppm >= 1000.0f) {
             snprintf(gas_buf, sizeof(gas_buf), "%.0f ppm", state->ppm);
         } else {
             snprintf(gas_buf, sizeof(gas_buf), "%.1f ppm", state->ppm);
         }
-        uint16_t gas_col = state->co_khi ? COLOR_WARN_AMBER : COLOR_WHITE;
-        lcd_draw_text_box(90, 116, 114, 22, gas_buf, 2, gas_col, COLOR_BG_DARK, false);
+
+        float safe_thr = (state->nguong_khi_bao > 0.1f) ? state->nguong_khi_bao : 5.0f;
+        uint16_t gas_col = COLOR_WHITE;
+        if (state->co_khi || state->ppm >= safe_thr) {
+            gas_col = COLOR_DANGER_RED;
+        } else if (state->ppm >= (0.7f * safe_thr)) {
+            gas_col = COLOR_WARN_AMBER;
+        }
+
+        lcd_draw_text_box(68, 106, 160, 22, gas_buf, 2, gas_col, COLOR_BG_DARK, false);
+        lcd_draw_gas_bar(12, 134, 216, 14, state->ppm, state->nguong_khi_bao, state->co_khi);
+    }
+
+    if (thr_changed) {
+        char thr_buf[24];
+        snprintf(thr_buf, sizeof(thr_buf), "THR: %.1f ppm", state->nguong_khi_bao);
+        lcd_draw_text_box(12, 162, 216, 18, thr_buf, 2, COLOR_CYAN, COLOR_BG_DARK, false);
     }
 
     if (force_all || (state->so_lan_su_co != s_last_state.so_lan_su_co)) {
-        char cnt_buf[16];
-        snprintf(cnt_buf, sizeof(cnt_buf), "%lu", (unsigned long)state->so_lan_su_co);
-        lcd_draw_text_box(132, 155, 66, 20, cnt_buf, 2, COLOR_CYAN, COLOR_BG_DARK, false);
-    }
-
-    if (force_all || (state->is_muted != s_last_state.is_muted)) {
-        if (state->is_muted) {
-            lcd_draw_text_box(56, 182, 128, 22, "MUTE (15s)", 2, COLOR_BLACK, COLOR_WARN_AMBER, true);
-        } else {
-            lcd_draw_text_box(56, 182, 128, 22, "BUZZ: ON", 2, COLOR_MUTED_TEXT, COLOR_PANEL_DARK, true);
-        }
+        char evt_buf[24];
+        snprintf(evt_buf, sizeof(evt_buf), "EVENTS: %lu", (unsigned long)state->so_lan_su_co);
+        lcd_draw_text_box(12, 183, 216, 18, evt_buf, 2, COLOR_WHITE, COLOR_BG_DARK, false);
     }
 
     if (force_all || (state->cloud_online != s_last_state.cloud_online)) {
         if (state->cloud_online) {
-            lcd_draw_text_box(76, 208, 88, 12, "NET: ON", 1, COLOR_CYAN, COLOR_PANEL_DARK, true);
+            lcd_draw_text_box(10, 214, 102, 20, "NET: ON",  2, COLOR_CYAN,       COLOR_PANEL_DARK, false);
         } else {
-            lcd_draw_text_box(76, 208, 88, 12, "NET: OFF", 1, COLOR_MUTED_TEXT, COLOR_PANEL_DARK, true);
+            lcd_draw_text_box(10, 214, 102, 20, "NET: OFF", 2, COLOR_MUTED_TEXT, COLOR_PANEL_DARK, false);
         }
     }
 
