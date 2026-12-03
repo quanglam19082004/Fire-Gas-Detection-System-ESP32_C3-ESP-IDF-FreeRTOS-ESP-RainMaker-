@@ -1,6 +1,18 @@
-# Fire & Gas Detection System (ESP32-C3 · ESP-IDF · FreeRTOS · ESP RainMaker)
+# Smart Fire & Gas alarm device (ESP32-C3 · ESP-IDF · FreeRTOS · ESP RainMaker)
 
 Firmware giám sát và cảnh báo cháy nổ thời gian thực chạy trên **ESP32-C3** (ESP-IDF v6.1 + FreeRTOS), thiết kế theo nguyên tắc **Offline-First** (an toàn cháy nổ cục bộ hoạt động độc lập, không bị chặn bởi Wi-Fi/BLE/Cloud) kết hợp **ESP RainMaker** qua BLE Provisioning và hiển thị mã QR + PoP trực tiếp trên màn hình vuông **1.54" TFT ST7789 240×240 (SPI, bản 8 chân có `CS`)** sử dụng driver `esp_lcd_new_panel_st7789` tích hợp sẵn trong ESP-IDF.
+
+Báo cáo dự án nằm ở tệp Smart Fire and Gas alarm device.pdf
+
+Giản đồ usecase [!Use case](assets/use_case_diagram.png)
+
+Giao diện thiết bị [!image1](assets/first_look.jpg)
+
+Sau khi kết nối mạng xong [!image2](assets/after_provisioning.jpg)
+
+Phát hiện lửa[!image3](assets/fire_detection.jpg)
+
+Phát hiện gas[!image4](assets/gas_detection.jpg)
 
 ---
 
@@ -54,6 +66,7 @@ Firmware giám sát và cảnh báo cháy nổ thời gian thực chạy trên *
 ## Sơ đồ nối dây phần cứng (ESP32-C3)
 
 Toàn bộ cấu hình chân nằm trong [`main/app_config.h`](main/app_config.h):
+Sơ đồ chân [!Pinout diagram](assets/pinout_diagram.png)
 
 | Module / Thiết bị | Tín hiệu | Chân ESP32-C3 | Ghi chú |
 | :--- | :--- | :--- | :--- |
