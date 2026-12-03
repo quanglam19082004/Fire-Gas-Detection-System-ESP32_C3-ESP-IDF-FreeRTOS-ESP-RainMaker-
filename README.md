@@ -5,19 +5,19 @@ Firmware giám sát và cảnh báo cháy nổ thời gian thực chạy trên *
 Báo cáo dự án nằm ở tệp Smart Fire and Gas alarm device.pdf
 
 Giản đồ usecase 
-[!Use case diagram](assets/use_case_diagram.png)
+[!Architecture](assets/use_case_diagram.png)
 
 Giao diện thiết bị 
-[!image1](assets/first_look.jpg)
+[!Architecture](assets/first_look.jpg)
 
 Sau khi kết nối mạng xong 
-[!image2](assets/after_provisioning.jpg)
+[!Architecture](assets/after_provisioning.jpg)
 
 Phát hiện lửa
-[!image3](assets/fire_detection.jpg)
+[!Architecture](assets/fire_detection.jpg)
 
 Phát hiện gas
-[!image4](assets/gas_detection.jpg)
+[!Architecture](assets/gas_detection.jpg)
 
 ---
 
@@ -73,7 +73,7 @@ Phát hiện gas
 Toàn bộ cấu hình chân nằm trong [`main/app_config.h`](main/app_config.h):
 
 Sơ đồ chân 
-[!Pinout diagram](assets/pinout_diagram.png)
+[!Architecture](assets/pinout_diagram.png)
 
 | Module / Thiết bị | Tín hiệu | Chân ESP32-C3 | Ghi chú |
 | :--- | :--- | :--- | :--- |
